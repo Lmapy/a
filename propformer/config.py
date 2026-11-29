@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any, Literal, Optional
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class _Base(BaseModel):
@@ -40,6 +40,12 @@ class DataConfig(_Base):
     synthetic_bars: int = 20_000
     synthetic_seed: int = 7
     synthetic_signal_strength: float = 0.0  # >0 injects a learnable, causal signal
+
+    @field_validator("start", "end", mode="before")
+    @classmethod
+    def _date_to_str(cls, v: Any) -> Any:
+        # YAML turns unquoted 2021-01-01 into a date object; accept both forms.
+        return v.isoformat() if hasattr(v, "isoformat") else v
 
 
 class FeatureConfig(_Base):
