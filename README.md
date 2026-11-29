@@ -30,8 +30,8 @@ Architecture and module specification: [`docs/DESIGN.md`](docs/DESIGN.md).
 2. **Features.** Scale-free features (returns, ATR-normalised ranges, volume, volatility regime, time of day...).
 3. **Labels that match the executed trade.** For each bar and for both directions we simulate the *exact* bracket
    the bot will place: entry at the next open, stop at `sl_atr_mult` x ATR, take-profit at `tp_atr_mult` x ATR,
-   time exit after `horizon_bars`, with fees and slippage. The label is which barrier is hit first (take-profit,
-   stop, or time). The model therefore learns the outcome of the trade you will really take, not a vague
+   time exit after `horizon_bars`. The label is which barrier is hit first (take-profit, stop, or time); fees,
+   slippage and funding are subtracted afterwards when the strategy computes each trade's expected value. The model therefore learns the outcome of the trade you will really take, not a vague
    "price goes up" target.
 4. **Model.** A patch-based transformer: a temporal transformer per symbol, then a cross-asset transformer that
    lets symbols see each other. It outputs, per symbol and side, class probabilities (TP / SL / timeout) and an
