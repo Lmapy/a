@@ -43,9 +43,13 @@ class WindowDataset(Dataset):
         asset_dropout: float = 0.0,
         train: bool = False,
         seed: int = 0,
+        maps: Optional[np.ndarray] = None,
     ) -> None:
         self.X = np.ascontiguousarray(X, dtype=np.float32)
         self.L = int(lookback)
+        self.maps = None if maps is None else np.asarray(maps)  # (T, A, bins, C), kept in its own dtype
+        if self.maps is not None and len(self.maps) != len(self.X):
+            raise ValueError("maps and X must have the same number of bars")
         self.labels = labels
         self.asset_dropout = float(asset_dropout)
         self.train = bool(train)
@@ -90,6 +94,8 @@ class WindowDataset(Dataset):
             "label_mask": torch.from_numpy(lv & am_eff),
             "t": torch.from_numpy(t),
         }
+        if self.maps is not None:
+            out["map"] = torch.from_numpy(np.nan_to_num(self.maps[t].astype(np.float32)))
         if self.labels is not None:
             lab = self.labels
             lm = lv & am_eff

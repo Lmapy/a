@@ -1,6 +1,8 @@
 """PropFormer: patch temporal encoder + cross-asset encoder + triple-barrier heads (DESIGN 5.4)."""
 from __future__ import annotations
 
+from typing import Optional
+
 import torch
 from torch import nn
 
@@ -15,9 +17,41 @@ def _encoder(d: int, heads: int, ff: int, layers: int, dropout: float) -> nn.Tra
     return nn.TransformerEncoder(layer, num_layers=layers, norm=nn.LayerNorm(d), enable_nested_tensor=False)
 
 
-class PropFormer(nn.Module):
-    def __init__(self, n_features: int, n_assets: int, cfg: ModelConfig) -> None:
+class MapReader(nn.Module):
+    """Reads the market map: bin tokens -> encoder over price bins -> cross-attention from h_t."""
+
+    def __init__(self, channels: int, bins: int, cfg: ModelConfig) -> None:
         super().__init__()
+        d = cfg.d_model
+        self.embed = nn.Linear(channels, d)
+        self.pos = nn.Parameter(torch.zeros(1, bins, d))  # encodes distance from the current price
+        nn.init.trunc_normal_(self.pos, std=0.02)
+        self.enc = _encoder(d, cfg.n_heads, cfg.ff_mult * d, cfg.map_layers, cfg.dropout)
+        self.attn = nn.MultiheadAttention(d, cfg.n_heads, dropout=cfg.dropout, batch_first=True)
+        self.fuse = nn.Sequential(nn.Linear(2 * d, d), nn.GELU(), nn.Dropout(cfg.dropout), nn.Linear(d, d))
+        self.keep_attn = False
+        self.last_attn: torch.Tensor | None = None
+
+    def forward(self, h: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
+        """h (B, A, d) temporal summary, m (B, A, bins, C) -> fused h (B, A, d)."""
+        B, A, nb, C = m.shape
+        tok = self.embed(torch.nan_to_num(m.float()).reshape(B * A, nb, C)) + self.pos
+        tok = self.enc(tok)
+        q = h.reshape(B * A, 1, -1)
+        hm, w = self.attn(q, tok, tok, need_weights=self.keep_attn, average_attn_weights=True)
+        if self.keep_attn and w is not None:
+            self.last_attn = w.reshape(B, A, nb).detach()
+        hm = hm.reshape(B, A, -1)
+        return h + self.fuse(torch.cat([h, hm], dim=-1))
+
+
+class PropFormer(nn.Module):
+    def __init__(self, n_features: int, n_assets: int, cfg: ModelConfig, map_channels: int = 0,
+                 map_bins: int = 0) -> None:
+        super().__init__()
+        self.map_channels, self.map_bins = int(map_channels), int(map_bins)
+        self.keep_attn = False
+        self.last_map_attn: Optional[torch.Tensor] = None
         self.cfg, self.F, self.A = cfg, n_features, n_assets
         P, S, L, d = cfg.patch_len, cfg.patch_stride, cfg.lookback, cfg.d_model
         if L < P:
@@ -31,6 +65,7 @@ class PropFormer(nn.Module):
         self.drop = nn.Dropout(cfg.dropout)
         self.temporal = _encoder(d, cfg.n_heads, cfg.ff_mult * d, cfg.temporal_layers, cfg.dropout)
         self.pool = nn.Linear(2 * d, d)
+        self.map_reader = MapReader(self.map_channels, self.map_bins, cfg) if self.map_channels > 0 else None
         self.cross = _encoder(d, cfg.n_heads, cfg.ff_mult * d, cfg.cross_layers, cfg.dropout)
         self.head_norm = nn.LayerNorm(2 * d)
 
@@ -40,7 +75,8 @@ class PropFormer(nn.Module):
         self.long_head, self.short_head = mlp(), mlp()
         self.long_reg, self.short_reg = nn.Linear(2 * d, 1), nn.Linear(2 * d, 1)
 
-    def forward(self, x: torch.Tensor, asset_mask: torch.Tensor) -> dict[str, torch.Tensor]:
+    def forward(self, x: torch.Tensor, asset_mask: torch.Tensor,
+                map: Optional[torch.Tensor] = None) -> dict[str, torch.Tensor]:  # noqa: A002
         B, A, L, F = x.shape
         P, S = self.cfg.patch_len, self.cfg.patch_stride
         xp = x[:, :, self.start:].unfold(2, P, S)  # (B, A, N, F, P)
@@ -52,6 +88,12 @@ class PropFormer(nn.Module):
         h = self.drop(h).reshape(B * A, self.N, -1)
         h = self.temporal(h)
         h = self.pool(torch.cat([h[:, -1], h.mean(1)], dim=-1)).reshape(B, A, -1)
+        self.last_map_attn = None
+        if self.map_reader is not None and map is not None:
+            self.map_reader.keep_attn = self.keep_attn
+            h = self.map_reader(h, map)
+            if self.keep_attn:
+                self.last_map_attn = self.map_reader.last_attn
         c = h + ae[None] if self.asset_emb is not None else h
         pad = ~asset_mask
         pad = pad & ~pad.all(dim=1, keepdim=True)  # all-masked rows: attend everywhere (avoids NaN)
@@ -66,15 +108,19 @@ class PropFormer(nn.Module):
 class LinearBaseline(nn.Module):
     """Linear model on last-bar features and window mean (honest baseline)."""
 
-    def __init__(self, n_features: int, n_assets: int, cfg: ModelConfig) -> None:
+    def __init__(self, n_features: int, n_assets: int, cfg: ModelConfig, map_channels: int = 0,
+                 map_bins: int = 0) -> None:
         super().__init__()
+        self.map_channels, self.map_bins = 0, 0
         self.lin = nn.Linear(2 * n_features, 8)
 
-    def forward(self, x: torch.Tensor, asset_mask: torch.Tensor) -> dict[str, torch.Tensor]:
+    def forward(self, x: torch.Tensor, asset_mask: torch.Tensor,
+                map: Optional[torch.Tensor] = None) -> dict[str, torch.Tensor]:  # noqa: A002
         o = self.lin(torch.cat([x[:, :, -1], x.mean(2)], dim=-1))
         return {"long_logits": o[..., 0:3], "short_logits": o[..., 3:6], "long_r": o[..., 6], "short_r": o[..., 7]}
 
 
-def build_model(cfg: ModelConfig, n_features: int, n_assets: int) -> nn.Module:
+def build_model(cfg: ModelConfig, n_features: int, n_assets: int, map_channels: int = 0,
+                map_bins: int = 0) -> nn.Module:
     cls = LinearBaseline if cfg.kind == "linear" else PropFormer
-    return cls(n_features, n_assets, cfg)
+    return cls(n_features, n_assets, cfg, map_channels, map_bins)

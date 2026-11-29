@@ -42,6 +42,8 @@ class TrainedModel:
     n_assets: int = 0
     clip: float = 5.0
     model_cfg: Optional[dict] = None  # ModelConfig dump (needed to rebuild the module)
+    map_channels: int = 0  # market-map layers the module reads (0 = no map)
+    map_bins: int = 0
 
 
 # --------------------------------------------------------------------------- setup helpers
@@ -67,6 +69,35 @@ def prepare_arrays(cfg: Config, panel: Optional[MarketPanel] = None):
     X, avail = build_features(panel, cfg.features)
     labels = build_labels(panel, cfg.labels)
     return panel, X, avail, labels
+
+
+def prepare_maps(cfg: Config, panel: MarketPanel) -> Optional[tuple[np.ndarray, np.ndarray]]:
+    """Market map (T, A, bins, C) float16 + ok (T, A), or None when ``market_map.enabled`` is off."""
+    if not cfg.market_map.enabled:
+        return None
+    from ..data.store import load_fine_panel
+    from ..features.market_map import build_market_map_cached
+
+    fine = load_fine_panel(cfg)
+    if fine is None:
+        log.warning("no %s data for the market map: falling back to main-timeframe bars",
+                    cfg.market_map.fine_timeframe)
+    return build_market_map_cached(cfg, panel, fine)
+
+
+def prepare_all(cfg: Config, panel: Optional[MarketPanel] = None) -> tuple:
+    """(panel, X, avail, labels[, maps]); ``ok`` of the map is ANDed into avail."""
+    panel, X, avail, labels = prepare_arrays(cfg, panel)
+    mk = prepare_maps(cfg, panel)
+    if mk is None:
+        return panel, X, avail, labels
+    M, ok = mk
+    return panel, X, np.asarray(avail, bool) & np.asarray(ok, bool), labels, M
+
+
+def _unpack(arrays: tuple):
+    """4-tuple (panel, X, avail, labels) or 5-tuple with maps -> always 5 values (maps may be None)."""
+    return arrays if len(arrays) == 5 else (*arrays, None)
 
 
 # --------------------------------------------------------------------------- normaliser
@@ -115,7 +146,8 @@ def _collect(model: torch.nn.Module, ds: WindowDataset, device, batch_size: int)
     keys = ["long_logits", "short_logits", "long_r", "short_r"]
     acc: dict[str, list] = {k: [] for k in keys + ["asset_mask", "label_mask", "y_long", "y_short", "r_long", "r_short"]}
     for b in ds.iter_batches(batch_size):
-        out = model(b["x"].to(device), b["asset_mask"].to(device))
+        mp = b["map"].to(device) if "map" in b else None
+        out = model(b["x"].to(device), b["asset_mask"].to(device), mp)
         for k in keys:
             acc[k].append(out[k].float().cpu())
         for k in ("asset_mask", "label_mask", "y_long", "y_short", "r_long", "r_short"):
@@ -168,7 +200,7 @@ def fit_temperature(logits: torch.Tensor, y: torch.Tensor, mask: torch.Tensor) -
 
 # --------------------------------------------------------------------------- training
 def train_one(cfg: Config, X: np.ndarray, avail: np.ndarray, labels: Labels, fold: Fold, seed: int,
-              fixed_epochs: Optional[int] = None) -> TrainedModel:
+              fixed_epochs: Optional[int] = None, maps: Optional[np.ndarray] = None) -> TrainedModel:
     """Train one member. With ``fixed_epochs`` run exactly that many epochs and keep the final
     weights (no early stopping); validation data is then used only for calibration/logging."""
     tc = cfg.train
@@ -179,11 +211,13 @@ def train_one(cfg: Config, X: np.ndarray, avail: np.ndarray, labels: Labels, fol
     mean, std = fit_normaliser(X, avail, fold.train_idx)
     Xn = apply_normaliser(X, mean, std, cfg.features.clip)
     stride = max(1, tc.sample_stride)
-    tr = WindowDataset(Xn, avail, labels, fold.train_idx[::stride], L, tc.asset_dropout, train=True, seed=seed)
-    va = WindowDataset(Xn, avail, labels, fold.val_idx[::stride], L, 0.0, train=False)
+    tr = WindowDataset(Xn, avail, labels, fold.train_idx[::stride], L, tc.asset_dropout, train=True, seed=seed,
+                       maps=maps)
+    va = WindowDataset(Xn, avail, labels, fold.val_idx[::stride], L, 0.0, train=False, maps=maps)
     if len(tr) == 0:
         raise ValueError("empty training set")
-    model = build_model(cfg.model, Fn, A).to(device)
+    mch, mbins = (int(maps.shape[3]), int(maps.shape[2])) if maps is not None else (0, 0)
+    model = build_model(cfg.model, Fn, A, mch, mbins).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=tc.lr, weight_decay=tc.weight_decay)
     spe = tr.n_batches(tc.batch_size)
     n_epochs = int(fixed_epochs) if fixed_epochs else tc.max_epochs
@@ -203,7 +237,7 @@ def train_one(cfg: Config, X: np.ndarray, avail: np.ndarray, labels: Labels, fol
         t0, tot, nb = time.time(), 0.0, 0
         for b in tr.iter_batches(tc.batch_size, shuffle=True):
             b = {k: v.to(device) for k, v in b.items()}
-            out = model(b["x"], b["asset_mask"])
+            out = model(b["x"], b["asset_mask"], b.get("map"))
             loss = compute_loss(out, b, cfg)
             opt.zero_grad(set_to_none=True)
             loss.backward()
@@ -243,21 +277,21 @@ def train_one(cfg: Config, X: np.ndarray, avail: np.ndarray, labels: Labels, fol
         state_dict={k: v.detach().cpu().clone() for k, v in model.state_dict().items()},
         norm_mean=mean, norm_std=std, temp_long=tl, temp_short=tsh, history=history,
         best_epoch=best_epoch, val_metrics=vm, n_features=Fn, n_assets=A, clip=cfg.features.clip,
-        model_cfg=cfg.model.model_dump(),
+        model_cfg=cfg.model.model_dump(), map_channels=mch, map_bins=mbins,
     )
 
 
 def module_from_trained(tm: TrainedModel, device=None) -> torch.nn.Module:
     from ..config import ModelConfig
 
-    m = build_model(ModelConfig(**tm.model_cfg), tm.n_features, tm.n_assets)
+    m = build_model(ModelConfig(**tm.model_cfg), tm.n_features, tm.n_assets, tm.map_channels, tm.map_bins)
     m.load_state_dict(tm.state_dict)
     return m.to(device or "cpu").eval()
 
 
 # --------------------------------------------------------------------------- inference
 def predict_arrays(models: list[TrainedModel], X: np.ndarray, avail: np.ndarray, t_indices: np.ndarray,
-                   lookback: int, device=None, batch_size: int = 256):
+                   lookback: int, device=None, batch_size: int = 256, maps: Optional[np.ndarray] = None):
     """Ensemble prediction -> (p_long (n,A,3), p_short (n,A,3), r_long (n,A), r_short (n,A)).
 
     Rows follow ``t_indices``; NaN where the asset is masked (or t is unusable)."""
@@ -274,12 +308,13 @@ def predict_arrays(models: list[TrainedModel], X: np.ndarray, avail: np.ndarray,
     ds = None
     for tm in models:
         Xn = apply_normaliser(X, tm.norm_mean, tm.norm_std, tm.clip)
-        ds = WindowDataset(Xn, avail, None, t_indices, lookback)
+        ds = WindowDataset(Xn, avail, None, t_indices, lookback, maps=maps if tm.map_channels > 0 else None)
         net = module_from_trained(tm, device)
         outs = {"pl": [], "ps": [], "rl": [], "rs": []}
         with torch.inference_mode():
             for b in ds.iter_batches(batch_size):
-                o = net(b["x"].to(device), b["asset_mask"].to(device))
+                o = net(b["x"].to(device), b["asset_mask"].to(device),
+                        b["map"].to(device) if "map" in b else None)
                 outs["pl"].append((o["long_logits"].float() / tm.temp_long).softmax(-1).cpu())
                 outs["ps"].append((o["short_logits"].float() / tm.temp_short).softmax(-1).cpu())
                 outs["rl"].append(o["long_r"].float().cpu())
@@ -362,8 +397,8 @@ def _jsonable(o):
 # --------------------------------------------------------------------------- walk-forward
 def run_walk_forward(cfg: Config, panel: Optional[MarketPanel] = None, arrays: Optional[tuple] = None) -> PredictionSet:
     """Purged expanding walk-forward -> OOS PredictionSet (+ artifacts). ``arrays`` may supply
-    precomputed (panel, X, avail, labels) (used by tests)."""
-    panel, X, avail, labels = arrays if arrays is not None else prepare_arrays(cfg, panel)
+    precomputed (panel, X, avail, labels[, maps]) (used by tests)."""
+    panel, X, avail, labels, maps = _unpack(arrays if arrays is not None else prepare_all(cfg, panel))
     device = setup_torch(cfg)
     L, H = cfg.model.lookback, cfg.labels.horizon_bars
     folds = walk_forward_splits(panel.T, bars_per_day(panel.timeframe), cfg.train, H, L)
@@ -373,9 +408,9 @@ def run_walk_forward(cfg: Config, panel: Optional[MarketPanel] = None, arrays: O
         t0 = time.time()
         log.info("fold %d/%d: train %d val %d test %d", k + 1, len(folds), len(fold.train_idx),
                  len(fold.val_idx), len(fold.test_idx))
-        members = [train_one(cfg, X, avail, labels, fold, cfg.train.seed + 1000 * k + s)
+        members = [train_one(cfg, X, avail, labels, fold, cfg.train.seed + 1000 * k + s, maps=maps)
                    for s in range(max(1, cfg.train.n_seeds))]
-        pl, ps, rl, rs = predict_arrays(members, X, avail, fold.test_idx, L, device, cfg.train.batch_size * 2)
+        pl, ps, rl, rs = predict_arrays(members, X, avail, fold.test_idx, L, device, cfg.train.batch_size * 2, maps)
         pset.p_long[fold.test_idx], pset.p_short[fold.test_idx] = pl, ps
         pset.r_long[fold.test_idx], pset.r_short[fold.test_idx] = rl, rs
         rec = {
@@ -409,6 +444,15 @@ def save_members(cfg: Config, members: list[TrainedModel], out_dir: Path, symbol
         "feature_cfg": cfg.features.model_dump(), "label_cfg": cfg.labels.model_dump(),
         "model_cfg": cfg.model.model_dump(), "trained_until": trained_until, "members": [],
     }
+    mch, mbins = members[0].map_channels, members[0].map_bins
+    meta["map_channels"], meta["map_bins"] = mch, mbins
+    if mch > 0:
+        meta["market_map"] = cfg.market_map.model_dump()
+        try:
+            from ..features.market_map import map_channel_names
+            meta["map_channel_names"] = list(map_channel_names(cfg.market_map))
+        except Exception:  # pragma: no cover - builder unavailable
+            meta["map_channel_names"] = [f"ch{i}" for i in range(mch)]
     for k, m in enumerate(members):
         torch.save(m.state_dict, out_dir / f"member_{k}.pt")
         meta["members"].append({
@@ -437,7 +481,7 @@ def final_epochs(cfg: Config) -> Optional[int]:
 
 def train_final(cfg: Config, panel: Optional[MarketPanel] = None, arrays: Optional[tuple] = None) -> Path:
     """Fit ``n_seeds`` members on all data (val = most recent slice) -> artifacts/model/."""
-    panel, X, avail, labels = arrays if arrays is not None else prepare_arrays(cfg, panel)
+    panel, X, avail, labels, maps = _unpack(arrays if arrays is not None else prepare_all(cfg, panel))
     fold = final_split(panel.T, bars_per_day(panel.timeframe), cfg.train, cfg.labels.horizon_bars,
                        cfg.model.lookback)
     epochs = final_epochs(cfg)
@@ -445,7 +489,7 @@ def train_final(cfg: Config, panel: Optional[MarketPanel] = None, arrays: Option
     members = []
     for k in range(max(1, cfg.train.n_seeds)):
         log.info("final member %d/%d", k + 1, cfg.train.n_seeds)
-        members.append(train_one(cfg, X, avail, labels, fold, cfg.train.seed + 7919 * (k + 1), fixed_epochs=epochs))
+        members.append(train_one(cfg, X, avail, labels, fold, cfg.train.seed + 7919 * (k + 1), fixed_epochs=epochs, maps=maps))
     try:
         from ..features.engineering import feature_names
         names = feature_names(cfg.features)
