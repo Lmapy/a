@@ -15,7 +15,7 @@ H = pd.Timedelta(hours=1)
 I = 100_000.0
 UP = SymbolPrediction(np.array([0.6, 0.3, 0.1]), np.array([0.1, 0.8, 0.1]), 0.8, -0.8)
 DOWN = SymbolPrediction(np.array([0.1, 0.8, 0.1]), np.array([0.6, 0.3, 0.1]), -0.8, 0.8)
-MEH = SymbolPrediction(np.array([0.3, 0.4, 0.3]), np.array([0.3, 0.4, 0.3]), 0.0, 0.0)
+MEH = SymbolPrediction(np.array([0.2, 0.5, 0.3]), np.array([0.2, 0.5, 0.3]), 0.0, 0.0)
 
 
 def mk(risk=None, firm=None, strategy=None, phase=None):
@@ -113,7 +113,7 @@ def test_position_count_caps():
     mixed = {s: (UP if i < 4 else DOWN) for i, s in enumerate(syms)}
     out = opens(e.on_bar(T0, b, mixed, I, I, [], r))
     assert len(out) == 3 and sum(o.side is Side.LONG for o in out) == 2
-    assert len(opens(e.on_bar(T0, b, p, I, I, [held("X"), held("Y")], r))) == 1
+    assert len(opens(e.on_bar(T0, b, p, I, I, [held("X"), held("Y", Side.SHORT)], r))) == 1
     cfg, e, r = mk(risk={"max_positions": 5, "base_risk_pct": 0.2}, strategy={"max_new_trades_per_bar": 1})
     assert len(opens(e.on_bar(T0, b, p, I, I, [], r))) == 1
     cfg, e, r = mk(risk={"max_positions": 5, "base_risk_pct": 0.2}, strategy={"max_new_trades_per_bar": 5},
