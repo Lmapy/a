@@ -25,7 +25,7 @@ Architecture and module specification: [`docs/DESIGN.md`](docs/DESIGN.md).
 
 ## 1. How it works
 
-1. **Data.** Hourly (configurable) candles and funding rates for a list of perpetual contracts, downloaded
+1. **Data.** 4-hour candles (configurable; 4h beat 1h out of sample, see `docs/RESULTS.md`) and funding rates for a list of perpetual contracts, downloaded
    from Binance's public bulk archive (no key needed) or via ccxt.
 2. **Features.** Scale-free features (returns, ATR-normalised ranges, volume, volatility regime, time of day...).
 3. **Labels that match the executed trade.** For each bar and for both directions we simulate the *exact* bracket
@@ -120,7 +120,8 @@ Where things land (defaults):
 | Trader state, trade log | `state/<account>_<mode>.json`, `state/<account>_<mode>_trades.csv` |
 | Logs | `logs/` |
 
-`train` on 10 symbols and 4 years of 1h data takes from tens of minutes (GPU) to a few hours (CPU); use
+`train` on 10 symbols and ~6 years of 4h data with a 3-model ensemble takes roughly 10-40 minutes on a 4-core CPU
+(much less on a GPU); 1h data is ~4x slower. Use
 `--set train.sample_stride=4` for a quicker first run. Use `n_seeds: 3` or more before going live.
 
 ## 5. Entering your firm's rules
