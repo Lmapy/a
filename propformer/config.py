@@ -102,7 +102,11 @@ class TrainConfig(_Base):
     embargo_bars: int = 24
     wf_folds: int = 4
     min_train_days: int = 365
-    n_seeds: int = 1  # ensemble size; 3+ recommended for live
+    n_seeds: int = 1  # ensemble size (members' probabilities are averaged)
+    # Epochs for the final (deployment) model. None = median best epoch of the walk-forward
+    # folds (artifacts/wf_report.json), so the deployed model is trained like the evaluated
+    # ones; 0 = early stopping on the final validation slice; N = exactly N epochs.
+    final_epochs: Optional[int] = None
     num_workers: int = 0  # keep 0 on Windows
     seed: int = 42
     threads: int = 0  # torch.set_num_threads; 0 = torch default

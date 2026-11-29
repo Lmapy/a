@@ -174,3 +174,24 @@ def test_save_load_predictor(tmp_path, monkeypatch):
     assert ps.symbols == pred.symbols and np.isnan(ps.p_long[-1, 1]).all() and ps.has(T - 1, 0)
     # consistent with predict_last
     np.testing.assert_allclose(ps.p_long[-1, 0], res["AAAUSDT"].p_long, atol=1e-4)
+
+
+def test_final_epochs_resolution(tmp_path):
+    from propformer.model.train import final_epochs
+    cfg = small_cfg(artifacts_dir=str(tmp_path))
+    assert final_epochs(cfg) is None  # no walk-forward report yet -> early stopping
+    (tmp_path / "wf_report.json").write_text(json.dumps({"folds": [
+        {"best_epochs": [11]}, {"best_epochs": [10]}, {"best_epochs": [4]}, {"best_epochs": [6]}]}))
+    assert final_epochs(cfg) == 8  # median of the folds' best epochs
+    cfg.train.final_epochs = 3
+    assert final_epochs(cfg) == 3
+    cfg.train.final_epochs = 0
+    assert final_epochs(cfg) is None
+
+
+def test_train_one_fixed_epochs_runs_exactly_n_and_keeps_last():
+    cfg = small_cfg(max_epochs=10, patience=1, sample_stride=4)
+    X, avail, lab = rand_data(T=200)
+    fold = Fold(np.arange(23, 140), np.arange(150, 170), np.arange(175, 190))
+    tm = train_one(cfg, X, avail, lab, fold, seed=2, fixed_epochs=2)
+    assert len(tm.history) == 2 and tm.best_epoch == 2  # no early stop, last weights kept

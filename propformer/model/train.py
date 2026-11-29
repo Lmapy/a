@@ -15,7 +15,7 @@ import torch.nn.functional as F
 
 from ..config import Config
 from ..types import CLASS_SL, CLASS_TP, Labels, MarketPanel, PredictionSet
-from ..utils import atomic_write_json, get_logger, resolve_device, set_seed, timeframe_to_seconds
+from ..utils import read_json, atomic_write_json, get_logger, resolve_device, set_seed, timeframe_to_seconds
 from .dataset import Fold, WindowDataset, final_split, walk_forward_splits
 from .transformer import build_model
 
@@ -167,7 +167,10 @@ def fit_temperature(logits: torch.Tensor, y: torch.Tensor, mask: torch.Tensor) -
 
 
 # --------------------------------------------------------------------------- training
-def train_one(cfg: Config, X: np.ndarray, avail: np.ndarray, labels: Labels, fold: Fold, seed: int) -> TrainedModel:
+def train_one(cfg: Config, X: np.ndarray, avail: np.ndarray, labels: Labels, fold: Fold, seed: int,
+              fixed_epochs: Optional[int] = None) -> TrainedModel:
+    """Train one member. With ``fixed_epochs`` run exactly that many epochs and keep the final
+    weights (no early stopping); validation data is then used only for calibration/logging."""
     tc = cfg.train
     device = setup_torch(cfg)
     set_seed(seed)
@@ -183,7 +186,8 @@ def train_one(cfg: Config, X: np.ndarray, avail: np.ndarray, labels: Labels, fol
     model = build_model(cfg.model, Fn, A).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=tc.lr, weight_decay=tc.weight_decay)
     spe = tr.n_batches(tc.batch_size)
-    total = max(1, spe * tc.max_epochs)
+    n_epochs = int(fixed_epochs) if fixed_epochs else tc.max_epochs
+    total = max(1, spe * n_epochs)
 
     def lr_lambda(step: int) -> float:
         if step < tc.warmup_steps:
@@ -194,7 +198,7 @@ def train_one(cfg: Config, X: np.ndarray, avail: np.ndarray, labels: Labels, fol
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lr_lambda)
     best, best_state, best_epoch, bad = float("inf"), None, 0, 0
     history: list[dict] = []
-    for ep in range(1, tc.max_epochs + 1):
+    for ep in range(1, n_epochs + 1):
         model.train()
         t0, tot, nb = time.time(), 0.0, 0
         for b in tr.iter_batches(tc.batch_size, shuffle=True):
@@ -215,6 +219,9 @@ def train_one(cfg: Config, X: np.ndarray, avail: np.ndarray, labels: Labels, fol
         log.info("ep %02d train %.4f val %.4f acc %.3f top10%%EV %.3f (%.1fs)", ep, rec["train_loss"],
                  rec["val_loss"], rec["val_acc"], rec["val_top_decile_ev"], rec["sec"])
         v = vs["loss"] if math.isfinite(vs["loss"]) else rec["train_loss"]
+        if fixed_epochs:
+            best, best_epoch = v, ep  # keep the last weights
+            continue
         if v < best - 1e-6:
             best, best_epoch, bad = v, ep, 0
             best_state = copy.deepcopy(model.state_dict())
@@ -413,15 +420,32 @@ def save_members(cfg: Config, members: list[TrainedModel], out_dir: Path, symbol
     return out_dir
 
 
+def final_epochs(cfg: Config) -> Optional[int]:
+    """Epoch count for the deployment model (see ``TrainConfig.final_epochs``); None = early stopping.
+
+    Early stopping on one recent validation slice is fragile in non-stationary markets: if that
+    slice disagrees with the training regime it can pick a nearly untrained model. By default the
+    final model is trained for the median best epoch found by the walk-forward folds instead.
+    """
+    fe = cfg.train.final_epochs
+    if fe is not None:
+        return int(fe) if fe > 0 else None
+    rep = read_json(cfg.artifacts_path("wf_report.json"), default=None) or {}
+    best = [int(e) for f in rep.get("folds", []) for e in (f.get("best_epochs") or []) if e]
+    return max(1, int(round(float(np.median(best))))) if best else None
+
+
 def train_final(cfg: Config, panel: Optional[MarketPanel] = None, arrays: Optional[tuple] = None) -> Path:
     """Fit ``n_seeds`` members on all data (val = most recent slice) -> artifacts/model/."""
     panel, X, avail, labels = arrays if arrays is not None else prepare_arrays(cfg, panel)
     fold = final_split(panel.T, bars_per_day(panel.timeframe), cfg.train, cfg.labels.horizon_bars,
                        cfg.model.lookback)
+    epochs = final_epochs(cfg)
+    log.info("final model: %s", f"{epochs} fixed epochs" if epochs else "early stopping on the last slice")
     members = []
     for k in range(max(1, cfg.train.n_seeds)):
         log.info("final member %d/%d", k + 1, cfg.train.n_seeds)
-        members.append(train_one(cfg, X, avail, labels, fold, cfg.train.seed + 7919 * (k + 1)))
+        members.append(train_one(cfg, X, avail, labels, fold, cfg.train.seed + 7919 * (k + 1), fixed_epochs=epochs))
     try:
         from ..features.engineering import FEATURE_NAMES
         names = list(FEATURE_NAMES)

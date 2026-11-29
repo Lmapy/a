@@ -122,7 +122,7 @@ Where things land (defaults):
 
 `train` on 10 symbols and ~6 years of 4h data with a 3-model ensemble takes roughly 10-40 minutes on a 4-core CPU
 (much less on a GPU); 1h data is ~4x slower. Use
-`--set train.sample_stride=4` for a quicker first run. Use `n_seeds: 3` or more before going live.
+`--set train.sample_stride=4` for a quicker first run. If you raise `n_seeds` (ensemble), run the walk-forward with the same value: averaging members makes probabilities less extreme, so thresholds must be re-checked.
 
 ## 5. Entering your firm's rules
 

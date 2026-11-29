@@ -38,7 +38,9 @@ train:
   patience: 4
   wf_folds: 4
   embargo_bars: 12
-  n_seeds: 3                    # ensemble of 3 models (averaged probabilities)
+  n_seeds: 1                    # as evaluated. Ensembles average probabilities (less extreme), so if you
+                                # raise this, re-run the walk-forward with the same value before trusting thresholds
+  final_epochs: null            # deployment model trains for the walk-forward's median best epoch
 
 strategy:
   min_ev_r: 0.10                # only trade when expected value >= 0.10 R after costs
