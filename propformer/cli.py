@@ -430,6 +430,22 @@ def cmd_demo(args, cfg: Config) -> int:
     return 0
 
 
+def _find_data_dir(given: str) -> str:
+    """Use `given` if it holds cached data, else search parent directories for a `data/` dir (worktrees)."""
+    for base in (Path.cwd(), *Path.cwd().parents):
+        cand = base / given if not Path(given).is_absolute() else Path(given)
+        if (cand / "binance_vision").exists():
+            return str(cand)
+    return given
+
+
+def cmd_research_bos(args, cfg: Config) -> int:
+    from .research.bos_study import run_study
+    run_study(args.timeframes, args.split, args.out, symbols=args.symbols,
+              data_dir=_find_data_dir(args.data_dir or cfg.data.data_dir))
+    return 0
+
+
 # --------------------------------------------------------------------------- parser / main
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
@@ -473,6 +489,13 @@ def build_parser() -> argparse.ArgumentParser:
     c = sub.add_parser("demo", help="synthetic end-to-end run in a temporary directory")
     c.add_argument("--dir", default=None, help="keep artifacts here instead of a temp directory")
     c.set_defaults(fn=cmd_demo)
+    c = sub.add_parser("research-bos", help="research: BOS retest-and-continuation study")
+    c.add_argument("--timeframes", nargs="+", default=["1h", "4h"])
+    c.add_argument("--split", default="2025-01-01", help="DEV < split <= VAL")
+    c.add_argument("--out", default="artifacts/research/bos")
+    c.add_argument("--symbols", nargs="+", default=None)
+    c.add_argument("--data-dir", default=None, help="cached data dir (default: config data.data_dir)")
+    c.set_defaults(fn=cmd_research_bos)
     return p
 
 
