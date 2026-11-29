@@ -384,3 +384,5 @@ pytest -m slow       # slow tests: training and the full end-to-end pipeline
 ## Results on real market data
 
 See [docs/RESULTS.md](docs/RESULTS.md).
+
+Break-of-structure + retest study (1h and 4h swing points: how often breaks are retested, which ones continue, and a tested definition): see [docs/BOS_RETEST.md](docs/BOS_RETEST.md). Re-run it with `propformer research-bos`.
