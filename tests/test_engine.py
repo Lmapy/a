@@ -143,9 +143,8 @@ def test_target_flatten_and_post_target_micro():
     acts = e.on_bar(t, bars("AAA"), {"AAA": UP}, 110_000, 110_200, [held()], r)
     assert acts == [CloseAllAction("target")]
     syms = ["AAA", "BBB", "CCC"]
+    # relaxed: the best setup is taken at micro risk even when its EV is not positive
     out = e.on_bar(t, bars(*syms), {s: MEH for s in syms}, 110_000, 110_000, [], r)
-    assert out == []  # relaxed but no positive EV
-    out = e.on_bar(t, bars(*syms), {"AAA": UP, "BBB": UP, "CCC": UP}, 110_000, 110_000, [], r)
     assert len(out) == 1 and out[0].tag == "micro"
     assert out[0].risk_amount == pytest.approx(I * 0.05 / 100, rel=1e-6)
     assert e.on_bar(t + H, bars(*syms), {"AAA": UP}, 110_000, 110_000, [], r) == []  # 1 per firm-day

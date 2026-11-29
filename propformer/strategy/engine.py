@@ -97,7 +97,10 @@ class DecisionEngine:
             return []
         intents = generate_intents(ts, bars, preds, cfg, relaxed=post_target)
         if post_target:
-            intents = [i for i in intents if i.ev_r > 0][:1]
+            # Post-target micro trades exist only to accumulate the firm's minimum
+            # trading days at ~0.05% risk, so take the best setup even if its EV is
+            # slightly negative rather than stall the pass.
+            intents = intents[:1]
         max_pos = risk.max_positions
         if firm.max_open_positions is not None:
             max_pos = min(max_pos, firm.max_open_positions)
