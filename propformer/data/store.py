@@ -27,7 +27,7 @@ def download(cfg: Config) -> None:
         ccxt_source.download_ccxt(d.ccxt_exchange, d.symbols, d.timeframe, d.start, d.end, d.data_dir)
     else:  # pragma: no cover
         raise ValueError(f"unknown data source {d.source!r}")
-    if cfg.market_map.enabled:
+    if cfg.market_map.enabled or cfg.market_map.forecast:
         ft = cfg.market_map.fine_timeframe
         if d.source == "binance_vision":
             binance_vision.download_binance_vision(

@@ -193,6 +193,8 @@ class SymbolPrediction:
     p_short: np.ndarray  # (3,)
     r_long: float  # predicted gross realised R of the long trade
     r_short: float
+    touch: Optional[np.ndarray] = None  # (bins,) P(price touches the bin within the horizon); forecast head only
+    occ: Optional[np.ndarray] = None  # (bins + 2,) predicted time-at-price [below, bins..., above]
 
 
 @dataclass

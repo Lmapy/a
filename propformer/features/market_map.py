@@ -26,6 +26,7 @@ log = get_logger(__name__)
 STRUCT_CHANNELS = ["res_unbroken", "sup_unbroken", "flip_support", "flip_resistance"]
 FINE_MAX_WINDOW_NS = int(pd.Timedelta(days=7).value)
 LAYER_CLIP = 3.0
+FORECAST_FIELDS = {"forecast", "forecast_weight", "importance"}  # not part of the input map (cache key)
 
 
 def map_channel_names(mcfg: MapConfig) -> list[str]:
@@ -37,6 +38,24 @@ def map_channel_names(mcfg: MapConfig) -> list[str]:
 
 def _ns(idx: pd.DatetimeIndex) -> np.ndarray:
     return idx.as_unit("ns").asi8
+
+
+def bin_offsets_atr(mcfg: MapConfig) -> np.ndarray:
+    """ATR offset of every bin centre from the close: bins evenly span close +/- span_atr x ATR."""
+    n = mcfg.bins
+    return ((np.arange(n) + 0.5) / n * 2.0 - 1.0) * mcfg.span_atr
+
+
+def bin_edges_atr(mcfg: MapConfig) -> np.ndarray:
+    """(bins + 1,) bin edges in ATR units around the close (the first/last are -/+ span_atr)."""
+    return np.linspace(-mcfg.span_atr, mcfg.span_atr, mcfg.bins + 1)
+
+
+def atr_and_computable(panel: MarketPanel, atr_period: int) -> tuple[np.ndarray, np.ndarray]:
+    """``(atr, comp)``: the ATR used as the map's price unit at every (bar, asset) and the cells where
+    a map (centre = close_t, unit = ATR_t) can be built. Shared by the input map and the forecast targets."""
+    atr = compute_atr(panel, atr_period)
+    return atr, np.isfinite(atr) & (atr > 0) & np.isfinite(panel.close)
 
 
 # --------------------------------------------------------------------------- volume profile layers
@@ -178,7 +197,7 @@ def build_market_map(panel: MarketPanel, fine: Optional[MarketPanel], mcfg: MapC
     t_pos = np.full(T, -1, np.int64)
     t_pos[t_idx] = np.arange(N)
 
-    atr = compute_atr(panel, atr_period)
+    atr, comp = atr_and_computable(panel, atr_period)
     ct_ns = _ns(panel.index) + int(panel.bar_delta.value)
     specs = [(i, int(timeframe_to_timedelta(w).value), True) for i, w in enumerate(mcfg.windows)]
     if mcfg.tpo_window:
@@ -203,9 +222,9 @@ def build_market_map(panel: MarketPanel, fine: Optional[MarketPanel], mcfg: MapC
             cover &= (ct_ns - w_ns) >= src.idx_ns[0]
         groups.append((src, [s[0] for s in sel], np.stack(los), hi, [s[2] for s in sel]))
 
-    comp = np.isfinite(atr) & (atr > 0) & np.isfinite(panel.close)  # computable cells (T, A)
+    # comp: computable cells (T, A)
     ok[:] = (comp & cover[:, None])[t_idx]
-    edges_in = np.linspace(-mcfg.span_atr, mcfg.span_atr, bins + 1)[1:-1].astype(np.float32)
+    edges_in = bin_edges_atr(mcfg)[1:-1].astype(np.float32)
     tmax = int(t_idx.max())
     ch_struct = C - len(STRUCT_CHANNELS)
     Mf = np.zeros((N, A, bins, C), np.float32)
@@ -234,7 +253,7 @@ def _cache_key(cfg: Config, panel: MarketPanel, fine: Optional[MarketPanel]) -> 
         "fine_tf": cfg.market_map.fine_timeframe,
         "fine_last": None if fine is None or fine.T == 0 else str(fine.index[-1]),
         "fine_used": fine is not None,
-        "map": json.loads(cfg.market_map.model_dump_json()),
+        "map": json.loads(cfg.market_map.model_dump_json(exclude=FORECAST_FIELDS)),
         "atr_period": cfg.labels.atr_period,
     }
     return hashlib.sha1(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]

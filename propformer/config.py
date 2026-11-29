@@ -110,6 +110,12 @@ class MapConfig(_Base):
     structure_ks: list[int] = Field(default_factory=lambda: [5, 10])  # swing strengths (main bars)
     level_decay_bars: int = 60  # structure-level weight decays as exp(-age / this)
     max_levels: int = 20  # most recent levels kept per type
+    # Forecast head: also predict, on the same price grid, where price will / will not go over the
+    # next labels.horizon_bars bars (touch probability + time-at-price per bin). Works with the map
+    # enabled (head also sees the bin tokens) or disabled (head sees the asset representation only).
+    forecast: bool = False
+    forecast_weight: float = 0.5  # weight of the forecast loss next to the trade loss
+    importance: bool = False  # out-of-sample permutation importance of the map layers (needs enabled)
 
 
 class TrainConfig(_Base):

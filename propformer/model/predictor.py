@@ -47,13 +47,20 @@ class Predictor:
                 temp_long=m["temp_long"], temp_short=m["temp_short"], best_epoch=m.get("best_epoch", 0),
                 n_features=meta["n_features"], n_assets=len(meta["symbols"]),
                 clip=meta["feature_cfg"]["clip"], model_cfg=meta["model_cfg"],
-                map_channels=int(meta.get("map_channels", 0) or 0), map_bins=int(meta.get("map_bins", 0) or 0)))
+                map_channels=int(meta.get("map_channels", 0) or 0), map_bins=int(meta.get("map_bins", 0) or 0),
+                forecast=bool(meta.get("forecast", False)), forecast_bins=int(meta.get("forecast_bins", 0) or 0),
+                clim_touch=None if "forecast_clim_touch" not in meta else np.asarray(meta["forecast_clim_touch"], np.float32),
+                clim_occ=None if "forecast_clim_occ" not in meta else np.asarray(meta["forecast_clim_occ"], np.float32)))
         return cls(members, meta["symbols"], meta["timeframe"], FeatureConfig(**fcfg),
                    LabelConfig(**meta["label_cfg"]), mcfg, meta, device)
 
     @property
     def uses_map(self) -> bool:
         return bool(self.members) and self.members[0].map_channels > 0 and self.map_cfg is not None
+
+    @property
+    def uses_forecast(self) -> bool:
+        return bool(self.members) and bool(self.members[0].forecast)
 
     # ------------------------------------------------------------------
     def _maps(self, p: MarketPanel, fine: Optional[MarketPanel], t: np.ndarray, avail: np.ndarray):
@@ -125,10 +132,14 @@ class Predictor:
         maps = None
         if self.uses_map:
             maps, avail = self._maps(p, fine, t, avail)
-        pl, ps, rl, rs = predict_arrays(self.members, X, avail, t, self.lookback, self.device, 1, maps)
+        fc: Optional[dict] = {} if self.uses_forecast else None
+        pl, ps, rl, rs = predict_arrays(self.members, X, avail, t, self.lookback, self.device, 1, maps,
+                                        forecast_out=fc)
         res = {}
         for a, s in enumerate(p.symbols):
             if np.isfinite(pl[0, a]).all() and np.isfinite(ps[0, a]).all():
                 res[s] = SymbolPrediction(pl[0, a].astype(np.float64), ps[0, a].astype(np.float64),
                                           float(np.nan_to_num(rl[0, a])), float(np.nan_to_num(rs[0, a])))
+                if fc and "touch" in fc:  # forecast head: P(touch) per bin (bins,), occupancy (bins + 2,)
+                    res[s].touch, res[s].occ = fc["touch"][0, a].astype(np.float64), fc["occ"][0, a].astype(np.float64)
         return res

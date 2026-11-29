@@ -44,12 +44,16 @@ class WindowDataset(Dataset):
         train: bool = False,
         seed: int = 0,
         maps: Optional[np.ndarray] = None,
+        future: Optional[dict] = None,
     ) -> None:
         self.X = np.ascontiguousarray(X, dtype=np.float32)
         self.L = int(lookback)
         self.maps = None if maps is None else np.asarray(maps)  # (T, A, bins, C), kept in its own dtype
         if self.maps is not None and len(self.maps) != len(self.X):
             raise ValueError("maps and X must have the same number of bars")
+        self.future = future  # forecast targets (see features.future_map), each (T, A[, K])
+        if future is not None and len(future["ok"]) != len(self.X):
+            raise ValueError("future targets and X must have the same number of bars")
         self.labels = labels
         self.asset_dropout = float(asset_dropout)
         self.train = bool(train)
@@ -62,6 +66,7 @@ class WindowDataset(Dataset):
         t = t[keep]
         keep = self.lm[t].any(1) if labels is not None else self.am[t].any(1)
         self.t = t[keep]
+        self.fm = None if future is None else self.am & np.asarray(future["ok"], bool)  # (T, A) forecast mask
         self._off = np.arange(-self.L + 1, 1, dtype=np.int64)
 
     def __len__(self) -> int:
@@ -96,6 +101,13 @@ class WindowDataset(Dataset):
         }
         if self.maps is not None:
             out["map"] = torch.from_numpy(np.nan_to_num(self.maps[t].astype(np.float32)))
+        if self.future is not None:
+            fut = self.future
+            fm = self.fm[t] & am_eff
+            out["reach_up"] = torch.from_numpy(np.nan_to_num(fut["reach_up"][t]).astype(np.float32))
+            out["reach_dn"] = torch.from_numpy(np.nan_to_num(fut["reach_dn"][t]).astype(np.float32))
+            out["occ"] = torch.from_numpy(fut["occ"][t].astype(np.float32))
+            out["fut_mask"] = torch.from_numpy(fm)
         if self.labels is not None:
             lab = self.labels
             lm = lv & am_eff

@@ -127,8 +127,11 @@ def cmd_train(args, cfg: Config) -> int:
     panel = load_panel(cfg)
     print(f"panel: {panel.T} bars x {panel.A} symbols ({panel.index[0]:%Y-%m-%d} .. {panel.index[-1]:%Y-%m-%d})")
     arrays = prepare_all(cfg, panel)
-    if len(arrays) == 5:
+    if len(arrays) >= 5 and arrays[4] is not None:
         print(f"market map: {arrays[4].shape[2]} bins x {arrays[4].shape[3]} channels per asset")
+    if len(arrays) == 6:
+        print(f"forecast head: {arrays[5]['occ'].shape[2] - 2} bins, horizon {cfg.labels.horizon_bars} bars, "
+              f"{int(arrays[5]['ok'].sum())} valid (bar, asset) targets")
     if not args.final_only:
         print("walk-forward training (out-of-sample predictions) ...")
         run_walk_forward(cfg, panel, arrays)
@@ -150,8 +153,9 @@ def cmd_explain_map(args, cfg: Config) -> int:
     if not (model_dir / "meta.json").exists():
         raise CliError(f"no trained model in {model_dir} - run `propformer train` first")
     pred = Predictor.load(model_dir)
-    if not pred.uses_map:
-        raise CliError("this model does not read the market map (train with --set market_map.enabled=true)")
+    if not (pred.uses_map or pred.uses_forecast):
+        raise CliError("this model neither reads the market map nor has the forecast head "
+                       "(train with --set market_map.enabled=true and/or market_map.forecast=true)")
     fine = load_fine_panel(cfg)
     if fine is None:
         print("WARNING: no fine-timeframe data; the map falls back to main-timeframe bars", file=sys.stderr)

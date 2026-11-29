@@ -31,12 +31,14 @@ class MapReader(nn.Module):
         self.fuse = nn.Sequential(nn.Linear(2 * d, d), nn.GELU(), nn.Dropout(cfg.dropout), nn.Linear(d, d))
         self.keep_attn = False
         self.last_attn: torch.Tensor | None = None
+        self.last_tokens: torch.Tensor | None = None  # encoded bin tokens (B, A, bins, d) of the last call
 
     def forward(self, h: torch.Tensor, m: torch.Tensor) -> torch.Tensor:
         """h (B, A, d) temporal summary, m (B, A, bins, C) -> fused h (B, A, d)."""
         B, A, nb, C = m.shape
         tok = self.embed(torch.nan_to_num(m.float()).reshape(B * A, nb, C)) + self.pos
         tok = self.enc(tok)
+        self.last_tokens = tok.reshape(B, A, nb, -1)
         q = h.reshape(B * A, 1, -1)
         hm, w = self.attn(q, tok, tok, need_weights=self.keep_attn, average_attn_weights=True)
         if self.keep_attn and w is not None:
@@ -45,9 +47,34 @@ class MapReader(nn.Module):
         return h + self.fuse(torch.cat([h, hm], dim=-1))
 
 
+class MapForecastHead(nn.Module):
+    """Per price bin: P(price touches the bin) and time-at-price logits, plus below/above overflow slots."""
+
+    def __init__(self, d: int, bins: int, cfg: ModelConfig) -> None:
+        super().__init__()
+        self.bins = bins
+        self.u = nn.Linear(2 * d, d)
+        self.pos = nn.Parameter(torch.zeros(1, 1, bins, d))
+        nn.init.trunc_normal_(self.pos, std=0.02)
+        self.norm = nn.LayerNorm(d)
+        self.drop = nn.Dropout(cfg.dropout)
+        self.out = nn.Linear(d, 2)
+        self.over = nn.Linear(2 * d, 2)
+
+    def forward(self, z: torch.Tensor, tok: Optional[torch.Tensor] = None) -> tuple[torch.Tensor, torch.Tensor]:
+        """z (B, A, 2d), tok (B, A, bins, d) or None -> touch (B, A, bins), occ (B, A, bins + 2)."""
+        u = self.u(z).unsqueeze(2) + self.pos
+        if tok is not None:
+            u = u + tok
+        o = self.out(self.drop(torch.nn.functional.gelu(self.norm(u))))  # (B, A, bins, 2)
+        ov = self.over(z)  # (B, A, 2): below, above
+        occ = torch.cat([ov[..., 0:1], o[..., 1], ov[..., 1:2]], dim=-1)
+        return o[..., 0], occ
+
+
 class PropFormer(nn.Module):
     def __init__(self, n_features: int, n_assets: int, cfg: ModelConfig, map_channels: int = 0,
-                 map_bins: int = 0) -> None:
+                 map_bins: int = 0, forecast: bool = False, forecast_bins: int = 0) -> None:
         super().__init__()
         self.map_channels, self.map_bins = int(map_channels), int(map_bins)
         self.keep_attn = False
@@ -72,6 +99,8 @@ class PropFormer(nn.Module):
         def mlp() -> nn.Sequential:
             return nn.Sequential(nn.Linear(2 * d, d), nn.GELU(), nn.Dropout(cfg.dropout), nn.Linear(d, 3))
 
+        fb = int(map_bins or forecast_bins)
+        self.forecast_head = MapForecastHead(d, fb, cfg) if forecast and fb > 0 else None
         self.long_head, self.short_head = mlp(), mlp()
         self.long_reg, self.short_reg = nn.Linear(2 * d, 1), nn.Linear(2 * d, 1)
 
@@ -89,29 +118,34 @@ class PropFormer(nn.Module):
         h = self.temporal(h)
         h = self.pool(torch.cat([h[:, -1], h.mean(1)], dim=-1)).reshape(B, A, -1)
         self.last_map_attn = None
+        tok = None
         if self.map_reader is not None and map is not None:
             self.map_reader.keep_attn = self.keep_attn
             h = self.map_reader(h, map)
             if self.keep_attn:
                 self.last_map_attn = self.map_reader.last_attn
+            tok = self.map_reader.last_tokens
         c = h + ae[None] if self.asset_emb is not None else h
         pad = ~asset_mask
         pad = pad & ~pad.all(dim=1, keepdim=True)  # all-masked rows: attend everywhere (avoids NaN)
         hx = self.cross(c, src_key_padding_mask=pad)
         z = self.head_norm(torch.cat([h, hx], dim=-1))
-        return {
+        out = {
             "long_logits": self.long_head(z), "short_logits": self.short_head(z),
             "long_r": self.long_reg(z).squeeze(-1), "short_r": self.short_reg(z).squeeze(-1),
         }
+        if self.forecast_head is not None:
+            out["touch_logits"], out["occ_logits"] = self.forecast_head(z, tok)
+        return out
 
 
 class LinearBaseline(nn.Module):
     """Linear model on last-bar features and window mean (honest baseline)."""
 
     def __init__(self, n_features: int, n_assets: int, cfg: ModelConfig, map_channels: int = 0,
-                 map_bins: int = 0) -> None:
+                 map_bins: int = 0, forecast: bool = False, forecast_bins: int = 0) -> None:
         super().__init__()
-        self.map_channels, self.map_bins = 0, 0
+        self.map_channels, self.map_bins = 0, 0  # forecast is ignored by the linear baseline
         self.lin = nn.Linear(2 * n_features, 8)
 
     def forward(self, x: torch.Tensor, asset_mask: torch.Tensor,
@@ -121,6 +155,6 @@ class LinearBaseline(nn.Module):
 
 
 def build_model(cfg: ModelConfig, n_features: int, n_assets: int, map_channels: int = 0,
-                map_bins: int = 0) -> nn.Module:
+                map_bins: int = 0, forecast: bool = False, forecast_bins: int = 0) -> nn.Module:
     cls = LinearBaseline if cfg.kind == "linear" else PropFormer
-    return cls(n_features, n_assets, cfg, map_channels, map_bins)
+    return cls(n_features, n_assets, cfg, map_channels, map_bins, forecast, forecast_bins)

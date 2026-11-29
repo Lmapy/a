@@ -235,6 +235,35 @@ Default size ≈ 0.4 M parameters (CPU-trainable).
   `predict_last(panel) -> dict[str, SymbolPrediction]` (reorders/selects panel symbols, missing →
   masked); `predict_panel(panel) -> PredictionSet`.
 
+### 5.5b Forecast head: "where will price go" (`features/future_map.py`, `market_map.forecast`)
+
+Off by default. On the SAME price grid as the input map (centre `close_t`, unit `ATR_t`, `bins` slots over
++/- `span_atr`; the ATR/centre come from `market_map.atr_and_computable`, `bin_offsets_atr` lives there too) the
+model forecasts what price does over the next `H = labels.horizon_bars` main bars. Works with the map enabled
+(the head also sees the encoded bin tokens) or disabled (asset representation + learned bin embeddings only).
+
+* **Targets** (`build_future_targets`, cached as `<data_dir>/cache/future_<hash>.npz`): `reach_up/dn` = (max high /
+  min low of bars t+1..t+H vs `close_t`) / ATR_t; `occ` (T, A, bins+2) = time-at-price from FINE bars opened at or
+  after the close of t and closed by the close of t+H, each bar weight 1 spread uniformly over [low, high] on the
+  map's bin edges (slot 0 below -span, slots 1..bins the grid, slot bins+1 above), normalised to 1;
+  `ok` = finite reach and >= 80 % of the expected fine bars. Nothing but `close_t`/`ATR_t` comes from the past.
+  The forecast `ok` is NOT ANDed into `avail`; the batch mask is `fut_mask = ok & asset available`.
+* **Head** (`MapForecastHead`): per bin `u_j = Linear(z) + pos_j (+ bin token_j)` -> LayerNorm -> GELU -> Linear(2):
+  a touch logit and an occupancy logit per bin; below/above overflow logits come from `Linear(z)`.
+* **Loss**: touch target_j = bin centre inside [-reach_dn, reach_up] (BCE over bins) + occupancy cross-entropy,
+  masked by `fut_mask`; `loss += market_map.forecast_weight * (touch + occ)`. Early stopping, validation and
+  temperature fitting use the trade loss only, so runs stay comparable with the baseline. The per-bin touch base
+  rate and mean occupancy of each model's TRAIN split are saved in `meta.json` (`forecast_clim_touch/occ`).
+* **Walk-forward metrics** (`wf_report.json`, per fold under `"forecast"`, fold mean in `meta.forecast`): Brier skill
+  vs the train climatology for touch (`touch_bss`, `touch_bss_near` for |offset| <= 3 ATR), occupancy cross-entropy
+  skill (`occ_skill`), and for k = 1, 2, 3 ATR the AUC (`auc_up{k}`, `auc_dn{k}`) and `dir_corr{k}` of
+  (p_up - p_dn) vs (touched_up - touched_dn). With `market_map.importance` each map layer (and "ALL") is shuffled
+  across the test samples of every asset (fixed seed) and the increase of the trade loss, touch Brier and occupancy
+  CE is stored per fold under `"importance"`. All on temperature-free logits.
+* **Inference**: `Predictor.uses_forecast`; `predict_last` fills `SymbolPrediction.touch` (bins,) and `.occ`
+  (bins+2,). `explain-map` adds the panel "Where price can go in the next H bars" (predicted vs climatological touch,
+  predicted occupancy, and the realized range/occupancy when t is at least H bars before the end of the data).
+
 ### 5.6 Strategy (`propformer/strategy/`)
 
 **signals.py**

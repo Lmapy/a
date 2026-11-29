@@ -14,6 +14,8 @@ import torch
 import torch.nn.functional as F
 
 from ..config import Config
+from ..features.future_map import touch_targets
+from ..features.market_map import bin_offsets_atr
 from ..types import CLASS_SL, CLASS_TP, Labels, MarketPanel, PredictionSet
 from ..utils import read_json, atomic_write_json, get_logger, resolve_device, set_seed, timeframe_to_seconds
 from .dataset import Fold, WindowDataset, final_split, walk_forward_splits
@@ -44,6 +46,10 @@ class TrainedModel:
     model_cfg: Optional[dict] = None  # ModelConfig dump (needed to rebuild the module)
     map_channels: int = 0  # market-map layers the module reads (0 = no map)
     map_bins: int = 0
+    forecast: bool = False  # module has the where-will-price-go head
+    forecast_bins: int = 0
+    clim_touch: Optional[np.ndarray] = None  # (bins,) train-split touch base rate
+    clim_occ: Optional[np.ndarray] = None  # (bins + 2,) train-split mean occupancy
 
 
 # --------------------------------------------------------------------------- setup helpers
@@ -71,33 +77,60 @@ def prepare_arrays(cfg: Config, panel: Optional[MarketPanel] = None):
     return panel, X, avail, labels
 
 
-def prepare_maps(cfg: Config, panel: MarketPanel) -> Optional[tuple[np.ndarray, np.ndarray]]:
+_LOAD = object()
+
+
+def _load_fine(cfg: Config) -> Optional[MarketPanel]:
+    from ..data.store import load_fine_panel
+
+    fine = load_fine_panel(cfg)
+    if fine is None and cfg.data.source != "synthetic":
+        log.warning("no %s data for the market map / forecast: falling back to main-timeframe bars",
+                    cfg.market_map.fine_timeframe)
+    return fine
+
+
+def prepare_maps(cfg: Config, panel: MarketPanel, fine=_LOAD) -> Optional[tuple[np.ndarray, np.ndarray]]:
     """Market map (T, A, bins, C) float16 + ok (T, A), or None when ``market_map.enabled`` is off."""
     if not cfg.market_map.enabled:
         return None
-    from ..data.store import load_fine_panel
     from ..features.market_map import build_market_map_cached
 
-    fine = load_fine_panel(cfg)
-    if fine is None:
-        log.warning("no %s data for the market map: falling back to main-timeframe bars",
-                    cfg.market_map.fine_timeframe)
+    fine = _load_fine(cfg) if fine is _LOAD else fine
     return build_market_map_cached(cfg, panel, fine)
 
 
+def prepare_future(cfg: Config, panel: MarketPanel, fine=_LOAD) -> Optional[dict]:
+    """Forecast targets (see ``features.future_map``), or None when ``market_map.forecast`` is off."""
+    if not cfg.market_map.forecast:
+        return None
+    from ..features.future_map import build_future_targets_cached
+
+    fine = _load_fine(cfg) if fine is _LOAD else fine
+    return build_future_targets_cached(cfg, panel, fine)
+
+
 def prepare_all(cfg: Config, panel: Optional[MarketPanel] = None) -> tuple:
-    """(panel, X, avail, labels[, maps]); ``ok`` of the map is ANDed into avail."""
+    """(panel, X, avail, labels[, maps[, future]]); ``ok`` of the map is ANDed into avail.
+
+    The tuple has 4 items without map/forecast, 5 with the map, 6 with the forecast targets
+    (maps is None there when the map is disabled). The forecast ``ok`` is NOT ANDed into avail."""
     panel, X, avail, labels = prepare_arrays(cfg, panel)
-    mk = prepare_maps(cfg, panel)
-    if mk is None:
-        return panel, X, avail, labels
-    M, ok = mk
-    return panel, X, np.asarray(avail, bool) & np.asarray(ok, bool), labels, M
+    need = cfg.market_map.enabled or cfg.market_map.forecast
+    fine = _load_fine(cfg) if need else None
+    mk = prepare_maps(cfg, panel, fine)
+    fut = prepare_future(cfg, panel, fine)
+    if mk is not None:
+        M, ok = mk
+        avail = np.asarray(avail, bool) & np.asarray(ok, bool)
+    if fut is not None:
+        return panel, X, avail, labels, (None if mk is None else M), fut
+    return (panel, X, avail, labels) if mk is None else (panel, X, avail, labels, M)
 
 
 def _unpack(arrays: tuple):
-    """4-tuple (panel, X, avail, labels) or 5-tuple with maps -> always 5 values (maps may be None)."""
-    return arrays if len(arrays) == 5 else (*arrays, None)
+    """4/5/6-tuple of ``prepare_all`` -> always 6 values (maps / future may be None)."""
+    return (*arrays, *([None] * (6 - len(arrays))))
 
 
 # --------------------------------------------------------------------------- normaliser
@@ -137,21 +170,49 @@ def compute_loss(out: dict, batch: dict, cfg: Config, smoothing: Optional[float]
         for s in ("long", "short"):
             tgt = batch[f"r_{s}"].clamp(REG_CLIP_LO, hi)
             loss = loss + tc.reg_loss_weight * (F.smooth_l1_loss(out[f"{s}_r"], tgt, reduction="none") * mf).sum() / den
+    if "touch_logits" in out and "fut_mask" in batch:
+        loss = loss + cfg.market_map.forecast_weight * forecast_loss(out, batch, cfg)
     return loss
 
 
+def forecast_loss(out: dict, batch: dict, cfg: Config) -> torch.Tensor:
+    """Touch BCE (mean over bins) + occupancy cross-entropy, averaged over the forecast-masked (B, A)."""
+    tl = out["touch_logits"]
+    off = torch.as_tensor(bin_offsets_atr(cfg.market_map), dtype=tl.dtype, device=tl.device)
+    if off.shape[0] != tl.shape[-1]:
+        raise ValueError(f"model has {tl.shape[-1]} forecast bins but market_map.bins={off.shape[0]}")
+    ru, rd = batch["reach_up"].unsqueeze(-1), batch["reach_dn"].unsqueeze(-1)
+    tgt = ((off <= ru) & (off >= -rd)).to(tl.dtype)
+    touch = F.binary_cross_entropy_with_logits(tl, tgt, reduction="none").mean(-1)
+    occ = -(batch["occ"] * F.log_softmax(out["occ_logits"], dim=-1)).sum(-1)
+    fm = batch["fut_mask"].to(tl.dtype)
+    return ((touch + occ) * fm).sum() / fm.sum().clamp_min(1.0)
+
+
+_TRADE_KEYS = ("asset_mask", "label_mask", "y_long", "y_short", "r_long", "r_short")
+_FUT_KEYS = ("reach_up", "reach_dn", "occ", "fut_mask")
+
+
 @torch.inference_mode()
-def _collect(model: torch.nn.Module, ds: WindowDataset, device, batch_size: int) -> dict[str, torch.Tensor]:
+def _collect(model: torch.nn.Module, ds: WindowDataset, device, batch_size: int,
+             map_override: Optional[np.ndarray] = None) -> dict[str, torch.Tensor]:
+    """Temperature-free logits (+ forecast logits / targets when present) over ``ds`` in its own order.
+    ``map_override`` (len(ds), A, bins, C) replaces the dataset's maps (permutation importance)."""
     model.eval()
     keys = ["long_logits", "short_logits", "long_r", "short_r"]
-    acc: dict[str, list] = {k: [] for k in keys + ["asset_mask", "label_mask", "y_long", "y_short", "r_long", "r_short"]}
+    acc: dict[str, list] = {k: [] for k in keys + list(_TRADE_KEYS)}
+    off = 0
     for b in ds.iter_batches(batch_size):
-        mp = b["map"].to(device) if "map" in b else None
+        if map_override is not None:
+            mp = torch.from_numpy(np.nan_to_num(map_override[off:off + len(b["t"])].astype(np.float32))).to(device)
+        else:
+            mp = b["map"].to(device) if "map" in b else None
+        off += len(b["t"])
         out = model(b["x"].to(device), b["asset_mask"].to(device), mp)
-        for k in keys:
-            acc[k].append(out[k].float().cpu())
-        for k in ("asset_mask", "label_mask", "y_long", "y_short", "r_long", "r_short"):
-            acc[k].append(b[k])
+        for k in keys + [k for k in ("touch_logits", "occ_logits") if k in out]:
+            acc.setdefault(k, []).append(out[k].float().cpu())
+        for k in _TRADE_KEYS + tuple(k for k in _FUT_KEYS if k in b):
+            acc.setdefault(k, []).append(b[k])
     return {k: torch.cat(v) for k, v in acc.items()} if acc["long_r"] else {}
 
 
@@ -200,7 +261,8 @@ def fit_temperature(logits: torch.Tensor, y: torch.Tensor, mask: torch.Tensor) -
 
 # --------------------------------------------------------------------------- training
 def train_one(cfg: Config, X: np.ndarray, avail: np.ndarray, labels: Labels, fold: Fold, seed: int,
-              fixed_epochs: Optional[int] = None, maps: Optional[np.ndarray] = None) -> TrainedModel:
+              fixed_epochs: Optional[int] = None, maps: Optional[np.ndarray] = None,
+              future: Optional[dict] = None) -> TrainedModel:
     """Train one member. With ``fixed_epochs`` run exactly that many epochs and keep the final
     weights (no early stopping); validation data is then used only for calibration/logging."""
     tc = cfg.train
@@ -211,13 +273,19 @@ def train_one(cfg: Config, X: np.ndarray, avail: np.ndarray, labels: Labels, fol
     mean, std = fit_normaliser(X, avail, fold.train_idx)
     Xn = apply_normaliser(X, mean, std, cfg.features.clip)
     stride = max(1, tc.sample_stride)
+    use_fc = future is not None and cfg.market_map.forecast and cfg.model.kind != "linear"
+    future = future if use_fc else None
     tr = WindowDataset(Xn, avail, labels, fold.train_idx[::stride], L, tc.asset_dropout, train=True, seed=seed,
-                       maps=maps)
-    va = WindowDataset(Xn, avail, labels, fold.val_idx[::stride], L, 0.0, train=False, maps=maps)
+                       maps=maps, future=future)
+    va = WindowDataset(Xn, avail, labels, fold.val_idx[::stride], L, 0.0, train=False, maps=maps)  # trade loss only
     if len(tr) == 0:
         raise ValueError("empty training set")
     mch, mbins = (int(maps.shape[3]), int(maps.shape[2])) if maps is not None else (0, 0)
-    model = build_model(cfg.model, Fn, A, mch, mbins).to(device)
+    fbins = int(future["occ"].shape[2]) - 2 if use_fc else 0
+    clim_touch = clim_occ = None
+    if use_fc:
+        clim_touch, clim_occ = climatology(tr, cfg.market_map)
+    model = build_model(cfg.model, Fn, A, mch, mbins, use_fc, fbins).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=tc.lr, weight_decay=tc.weight_decay)
     spe = tr.n_batches(tc.batch_size)
     n_epochs = int(fixed_epochs) if fixed_epochs else tc.max_epochs
@@ -278,23 +346,40 @@ def train_one(cfg: Config, X: np.ndarray, avail: np.ndarray, labels: Labels, fol
         norm_mean=mean, norm_std=std, temp_long=tl, temp_short=tsh, history=history,
         best_epoch=best_epoch, val_metrics=vm, n_features=Fn, n_assets=A, clip=cfg.features.clip,
         model_cfg=cfg.model.model_dump(), map_channels=mch, map_bins=mbins,
+        forecast=use_fc, forecast_bins=fbins, clim_touch=clim_touch, clim_occ=clim_occ,
     )
+
+
+def climatology(ds: WindowDataset, mcfg) -> tuple[np.ndarray, np.ndarray]:
+    """Train-split base rates: per-bin touch frequency (bins,) and mean occupancy (bins + 2,)."""
+    fut, t = ds.future, ds.t
+    bins = int(fut["occ"].shape[2]) - 2
+    m = ds.fm[t]
+    if not m.any():
+        return np.full(bins, 0.5, np.float32), np.full(bins + 2, 1.0 / (bins + 2), np.float32)
+    touch = touch_targets(fut["reach_up"][t][m], fut["reach_dn"][t][m], bin_offsets_atr(mcfg)).mean(0)
+    occ = fut["occ"][t][m].astype(np.float64).mean(0)
+    return touch.astype(np.float32), (occ / max(occ.sum(), 1e-12)).astype(np.float32)
 
 
 def module_from_trained(tm: TrainedModel, device=None) -> torch.nn.Module:
     from ..config import ModelConfig
 
-    m = build_model(ModelConfig(**tm.model_cfg), tm.n_features, tm.n_assets, tm.map_channels, tm.map_bins)
+    m = build_model(ModelConfig(**tm.model_cfg), tm.n_features, tm.n_assets, tm.map_channels, tm.map_bins,
+                    tm.forecast, tm.forecast_bins)
     m.load_state_dict(tm.state_dict)
     return m.to(device or "cpu").eval()
 
 
 # --------------------------------------------------------------------------- inference
 def predict_arrays(models: list[TrainedModel], X: np.ndarray, avail: np.ndarray, t_indices: np.ndarray,
-                   lookback: int, device=None, batch_size: int = 256, maps: Optional[np.ndarray] = None):
+                   lookback: int, device=None, batch_size: int = 256, maps: Optional[np.ndarray] = None,
+                   forecast_out: Optional[dict] = None):
     """Ensemble prediction -> (p_long (n,A,3), p_short (n,A,3), r_long (n,A), r_short (n,A)).
 
-    Rows follow ``t_indices``; NaN where the asset is masked (or t is unusable)."""
+    Rows follow ``t_indices``; NaN where the asset is masked (or t is unusable). If ``forecast_out`` is a
+    dict and the models have the forecast head it receives ``touch`` (n,A,bins) and ``occ`` (n,A,bins+2)
+    probabilities (ensemble mean, temperature-free, NaN where masked)."""
     device = device or torch.device("cpu")
     t_indices = np.asarray(t_indices, dtype=np.int64)
     n, A = len(t_indices), X.shape[1]
@@ -311,6 +396,8 @@ def predict_arrays(models: list[TrainedModel], X: np.ndarray, avail: np.ndarray,
         ds = WindowDataset(Xn, avail, None, t_indices, lookback, maps=maps if tm.map_channels > 0 else None)
         net = module_from_trained(tm, device)
         outs = {"pl": [], "ps": [], "rl": [], "rs": []}
+        if forecast_out is not None and tm.forecast:
+            outs.update(tp=[], op=[])
         with torch.inference_mode():
             for b in ds.iter_batches(batch_size):
                 o = net(b["x"].to(device), b["asset_mask"].to(device),
@@ -319,10 +406,13 @@ def predict_arrays(models: list[TrainedModel], X: np.ndarray, avail: np.ndarray,
                 outs["ps"].append((o["short_logits"].float() / tm.temp_short).softmax(-1).cpu())
                 outs["rl"].append(o["long_r"].float().cpu())
                 outs["rs"].append(o["short_r"].float().cpu())
+                if "tp" in outs:
+                    outs["tp"].append(o["touch_logits"].float().sigmoid().cpu())
+                    outs["op"].append(o["occ_logits"].float().softmax(-1).cpu())
         cur = {k: torch.cat(v).numpy() for k, v in outs.items()} if outs["pl"] else None
         if cur is None:
             return pl, ps, rl, rs
-        acc = cur if acc is None else {k: acc[k] + cur[k] for k in acc}
+        acc = cur if acc is None else {k: acc[k] + cur[k] for k in acc if k in cur}
     k = len(models)
     pos = order[np.searchsorted(sorted_t, ds.t)]
     am = ds.am[ds.t]
@@ -330,6 +420,12 @@ def predict_arrays(models: list[TrainedModel], X: np.ndarray, avail: np.ndarray,
         v = acc[src] / k
         v = np.where(am[..., None] if v.ndim == 3 else am, v, np.nan)
         dst[pos] = v
+    if forecast_out is not None and "tp" in acc:
+        for src, name in (("tp", "touch"), ("op", "occ")):
+            v = np.where(am[..., None], acc[src] / k, np.nan).astype(np.float32)
+            full = np.full((n,) + v.shape[1:], np.nan, np.float32)
+            full[pos] = v
+            forecast_out[name] = full
     return pl, ps, rl, rs
 
 
@@ -394,21 +490,166 @@ def _jsonable(o):
     return o
 
 
+# --------------------------------------------------------------------------- forecast skill / importance
+NEAR_ATR = 3.0
+AUC_KS = (1, 2, 3)
+
+
+def auc_score(p: np.ndarray, y: np.ndarray) -> float:
+    """ROC AUC via average ranks (ties handled); NaN when one class is missing."""
+    y = np.asarray(y, bool)
+    n1 = int(y.sum())
+    n0 = len(y) - n1
+    if n1 == 0 or n0 == 0:
+        return float("nan")
+    _, inv, cnt = np.unique(p, return_inverse=True, return_counts=True)
+    last = np.cumsum(cnt)
+    ranks = (last - (cnt - 1) / 2.0)[inv]  # average 1-based rank of every tie group
+    return float((ranks[y].sum() - n1 * (n1 + 1) / 2.0) / (n1 * n0))
+
+
+def _corr(a: np.ndarray, b: np.ndarray) -> float:
+    if len(a) < 2 or a.std() < 1e-12 or b.std() < 1e-12:
+        return float("nan")
+    return float(np.corrcoef(a, b)[0, 1])
+
+
+def _forecast_core(c: dict, mcfg) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Masked flat arrays: P (m, bins) touch prob, Y (m, bins) touch target, per-sample occ CE."""
+    m = c["fut_mask"]
+    off = bin_offsets_atr(mcfg)
+    P = c["touch_logits"][m].sigmoid().double().numpy()
+    Y = touch_targets(c["reach_up"][m].numpy(), c["reach_dn"][m].numpy(), off).astype(np.float64)
+    ce = (-(c["occ"][m] * c["occ_logits"][m].log_softmax(-1)).sum(-1)).double().numpy()
+    return P, Y, ce
+
+
+def forecast_metrics(c: dict, mcfg, clim_touch: np.ndarray, clim_occ: np.ndarray) -> dict:
+    """OOS skill of the forecast head on a collected test set (masked by ``fut_mask``)."""
+    off = bin_offsets_atr(mcfg)
+    m = c["fut_mask"]
+    n = int(m.sum())
+    out: dict = {"n": n}
+    if n == 0:
+        return out
+    P, Y, ce = _forecast_core(c, mcfg)
+    ct = np.asarray(clim_touch, np.float64)[None, :]
+    b, bc = float(((P - Y) ** 2).mean()), float(((ct - Y) ** 2).mean())
+    near = np.abs(off) <= NEAR_ATR
+    bn, bcn = float(((P - Y)[:, near] ** 2).mean()), float(((ct - Y)[:, near] ** 2).mean())
+    co = np.clip(np.asarray(clim_occ, np.float64), 1e-6, None)
+    co = co / co.sum()
+    occ_t = c["occ"][m].double().numpy()
+    ce_c = float((-(occ_t * np.log(co)[None, :]).sum(-1)).mean())
+    out.update(touch_brier=b, touch_brier_clim=bc, touch_bss=1 - b / bc if bc > 0 else float("nan"),
+               touch_bss_near=1 - bn / bcn if bcn > 0 else float("nan"),
+               occ_ce=float(ce.mean()), occ_ce_clim=ce_c, occ_skill=1 - float(ce.mean()) / ce_c)
+    for k in AUC_KS:
+        ju, jd = int(np.argmin(np.abs(off - k))), int(np.argmin(np.abs(off + k)))
+        out[f"auc_up{k}"] = auc_score(P[:, ju], Y[:, ju])
+        out[f"auc_dn{k}"] = auc_score(P[:, jd], Y[:, jd])
+        out[f"dir_corr{k}"] = _corr(P[:, ju] - P[:, jd], Y[:, ju] - Y[:, jd])
+    return out
+
+
+def _trade_loss0(c: dict, cfg: Config) -> float:
+    """Masked trade loss without label smoothing on temperature-free logits."""
+    batch = {k: c[k] for k in ("label_mask", "y_long", "y_short", "r_long", "r_short")}
+    return float(compute_loss({k: c[k] for k in ("long_logits", "short_logits", "long_r", "short_r")}, batch, cfg,
+                              smoothing=0.0))
+
+
+def permutation_importance(model: torch.nn.Module, ds: WindowDataset, device, batch_size: int, cfg: Config,
+                           names: list[str], base: dict, clim_touch=None, clim_occ=None, seed: int = 0) -> dict:
+    """Shuffle each map layer (and all layers: "ALL") across the test samples of every asset and report
+    the loss / Brier / occupancy-CE increase vs the unpermuted model."""
+    Mt = ds.maps[ds.t]  # (n, A, bins, C)
+    n, A = Mt.shape[:2]
+    has_fc = "touch_logits" in base and clim_touch is not None
+
+    def stats(c: dict) -> dict:
+        d = {"trade_loss": _trade_loss0(c, cfg)}
+        if has_fc:
+            fm = forecast_metrics(c, cfg.market_map, clim_touch, clim_occ)
+            d["touch_brier"], d["occ_ce"] = fm.get("touch_brier", float("nan")), fm.get("occ_ce", float("nan"))
+        return d
+
+    b0 = stats(base)
+    res: dict = {}
+    for ci, name in enumerate(list(names) + ["ALL"]):
+        rng = np.random.default_rng(seed)
+        Mp = Mt.copy()
+        ch = slice(None) if name == "ALL" else [ci]
+        for a in range(A):
+            perm = rng.permutation(n)
+            Mp[:, a][..., ch] = Mt[perm, a][..., ch]
+        c = _collect(model, ds, device, batch_size, map_override=Mp)
+        s1 = stats(c)
+        res[name] = {"d_trade_loss": s1["trade_loss"] - b0["trade_loss"]}
+        if has_fc:
+            res[name]["d_touch_brier"] = s1["touch_brier"] - b0["touch_brier"]
+            res[name]["d_occ_ce"] = s1["occ_ce"] - b0["occ_ce"]
+    return res
+
+
+def _mean_dicts(ds_: list):
+    """Elementwise mean of nested numeric dicts (NaN / None ignored)."""
+    ds_ = [d for d in ds_ if d is not None]
+    if not ds_:
+        return None
+    if isinstance(ds_[0], dict):
+        keys = [k for d in ds_ for k in d]
+        keys = list(dict.fromkeys(keys))
+        return {k: _mean_dicts([d.get(k) for d in ds_]) for k in keys}
+    vals = [float(v) for v in ds_ if v is not None and math.isfinite(float(v))]
+    return float(np.mean(vals)) if vals else None
+
+
+def _fold_forecast_eval(cfg: Config, members: list[TrainedModel], X, avail, labels, fold: Fold, maps, future,
+                        device) -> tuple[Optional[dict], Optional[dict]]:
+    """(forecast metrics, permutation importance) of a fold's members on its test set (member-averaged)."""
+    fcs, imps = [], []
+    for tm in members:
+        want_fc = tm.forecast and future is not None
+        want_imp = cfg.market_map.importance and tm.map_channels > 0 and maps is not None
+        if not (want_fc or want_imp):
+            continue
+        Xn = apply_normaliser(X, tm.norm_mean, tm.norm_std, tm.clip)
+        ds = WindowDataset(Xn, avail, labels, fold.test_idx, cfg.model.lookback,
+                           maps=maps if tm.map_channels > 0 else None, future=future if want_fc else None)
+        if len(ds) == 0:
+            continue
+        net = module_from_trained(tm, device)
+        bs = cfg.train.batch_size * 2
+        base = _collect(net, ds, device, bs)
+        if want_fc:
+            fcs.append(forecast_metrics(base, cfg.market_map, tm.clim_touch, tm.clim_occ))
+        if want_imp:
+            from ..features.market_map import map_channel_names
+
+            imps.append(permutation_importance(net, ds, device, bs, cfg, list(map_channel_names(cfg.market_map)),
+                                               base, tm.clim_touch if want_fc else None,
+                                               tm.clim_occ if want_fc else None))
+    return _mean_dicts(fcs), _mean_dicts(imps)
+
+
 # --------------------------------------------------------------------------- walk-forward
 def run_walk_forward(cfg: Config, panel: Optional[MarketPanel] = None, arrays: Optional[tuple] = None) -> PredictionSet:
     """Purged expanding walk-forward -> OOS PredictionSet (+ artifacts). ``arrays`` may supply
     precomputed (panel, X, avail, labels[, maps]) (used by tests)."""
-    panel, X, avail, labels, maps = _unpack(arrays if arrays is not None else prepare_all(cfg, panel))
+    panel, X, avail, labels, maps, future = _unpack(arrays if arrays is not None else prepare_all(cfg, panel))
     device = setup_torch(cfg)
     L, H = cfg.model.lookback, cfg.labels.horizon_bars
     folds = walk_forward_splits(panel.T, bars_per_day(panel.timeframe), cfg.train, H, L)
     pset = PredictionSet.empty(panel.index, panel.symbols)
     report: list[dict] = []
+    fc_folds: list = []
     for k, fold in enumerate(folds):
         t0 = time.time()
         log.info("fold %d/%d: train %d val %d test %d", k + 1, len(folds), len(fold.train_idx),
                  len(fold.val_idx), len(fold.test_idx))
-        members = [train_one(cfg, X, avail, labels, fold, cfg.train.seed + 1000 * k + s, maps=maps)
+        members = [train_one(cfg, X, avail, labels, fold, cfg.train.seed + 1000 * k + s, maps=maps,
+                             future=future)
                    for s in range(max(1, cfg.train.n_seeds))]
         pl, ps, rl, rs = predict_arrays(members, X, avail, fold.test_idx, L, device, cfg.train.batch_size * 2, maps)
         pset.p_long[fold.test_idx], pset.p_short[fold.test_idx] = pl, ps
@@ -424,10 +665,19 @@ def run_walk_forward(cfg: Config, panel: Optional[MarketPanel] = None, arrays: O
             "seconds": time.time() - t0,
         }
         rec.update(_oos_metrics(cfg, labels, panel, fold.test_idx, pl, ps, rl, rs))
+        fcm, imp = _fold_forecast_eval(cfg, members, X, avail, labels, fold, maps, future, device)
+        if fcm is not None:
+            rec["forecast"] = fcm
+            fc_folds.append(fcm)
+            log.info("fold %d forecast: touch BSS %s occ skill %s", k, fcm.get("touch_bss"), fcm.get("occ_skill"))
+        if imp is not None:
+            rec["importance"] = imp
         log.info("fold %d: test loss %s acc %s trades %s", k, rec["test_loss"], rec["test_acc"], rec["trades"])
         report.append(rec)
     pset.meta = {"kind": "walk_forward", "n_folds": len(folds), "model": cfg.model.kind,
                  "n_seeds": cfg.train.n_seeds, "lookback": L}
+    if fc_folds:
+        pset.meta["forecast"] = _mean_dicts(fc_folds)  # mean over folds
     pset.save(cfg.artifacts_path("oos_predictions.npz"))
     atomic_write_json(cfg.artifacts_path("wf_report.json"), _jsonable({"folds": report, "meta": pset.meta}))
     return pset
@@ -446,8 +696,15 @@ def save_members(cfg: Config, members: list[TrainedModel], out_dir: Path, symbol
     }
     mch, mbins = members[0].map_channels, members[0].map_bins
     meta["map_channels"], meta["map_bins"] = mch, mbins
+    fc = bool(members[0].forecast)
+    if fc:
+        meta["forecast"], meta["forecast_bins"] = True, members[0].forecast_bins
+        for key, attr in (("forecast_clim_touch", "clim_touch"), ("forecast_clim_occ", "clim_occ")):
+            meta[key] = np.mean([getattr(m, attr) for m in members], axis=0).tolist()
+    if mch > 0 or fc:
+        meta["market_map"] = cfg.market_map.model_dump(
+            exclude=None if (fc or cfg.market_map.importance) else {"forecast", "forecast_weight", "importance"})
     if mch > 0:
-        meta["market_map"] = cfg.market_map.model_dump()
         try:
             from ..features.market_map import map_channel_names
             meta["map_channel_names"] = list(map_channel_names(cfg.market_map))
@@ -481,7 +738,7 @@ def final_epochs(cfg: Config) -> Optional[int]:
 
 def train_final(cfg: Config, panel: Optional[MarketPanel] = None, arrays: Optional[tuple] = None) -> Path:
     """Fit ``n_seeds`` members on all data (val = most recent slice) -> artifacts/model/."""
-    panel, X, avail, labels, maps = _unpack(arrays if arrays is not None else prepare_all(cfg, panel))
+    panel, X, avail, labels, maps, future = _unpack(arrays if arrays is not None else prepare_all(cfg, panel))
     fold = final_split(panel.T, bars_per_day(panel.timeframe), cfg.train, cfg.labels.horizon_bars,
                        cfg.model.lookback)
     epochs = final_epochs(cfg)
@@ -489,7 +746,8 @@ def train_final(cfg: Config, panel: Optional[MarketPanel] = None, arrays: Option
     members = []
     for k in range(max(1, cfg.train.n_seeds)):
         log.info("final member %d/%d", k + 1, cfg.train.n_seeds)
-        members.append(train_one(cfg, X, avail, labels, fold, cfg.train.seed + 7919 * (k + 1), fixed_epochs=epochs, maps=maps))
+        members.append(train_one(cfg, X, avail, labels, fold, cfg.train.seed + 7919 * (k + 1), fixed_epochs=epochs, maps=maps,
+                                  future=future))
     try:
         from ..features.engineering import feature_names
         names = feature_names(cfg.features)

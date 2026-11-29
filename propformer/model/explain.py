@@ -14,16 +14,11 @@ import torch
 
 from ..config import Config, MapConfig
 from ..features.engineering import compute_atr
+from ..features.market_map import bin_offsets_atr
 from ..strategy.signals import cost_r, expected_value
 from ..types import CLASS_SL, CLASS_TP, MarketPanel
 from .dataset import WindowDataset
 from .train import apply_normaliser, module_from_trained
-
-
-def bin_offsets_atr(mcfg: MapConfig) -> np.ndarray:
-    """ATR offset of every bin centre from the close: bins evenly span close +/- span_atr x ATR."""
-    n = mcfg.bins
-    return ((np.arange(n) + 0.5) / n * 2.0 - 1.0) * mcfg.span_atr
 
 
 def channel_names(predictor) -> list[str]:
@@ -41,8 +36,8 @@ def channel_names(predictor) -> list[str]:
 def explain_at(cfg: Config, predictor, panel: MarketPanel, fine: Optional[MarketPanel], symbol: str,
                when: Optional[str] = None) -> dict:
     """Run the model with attention capture + gradients at one bar. Returns a dict of arrays."""
-    if not predictor.uses_map:
-        raise ValueError("this model does not read the market map")
+    if not (predictor.uses_map or predictor.uses_forecast):
+        raise ValueError("this model neither reads the market map nor has the forecast head")
     if symbol not in predictor.symbols:
         raise ValueError(f"{symbol} is not a model symbol ({', '.join(predictor.symbols)})")
     a = predictor.symbols.index(symbol)
@@ -56,11 +51,15 @@ def explain_at(cfg: Config, predictor, panel: MarketPanel, fine: Optional[Market
         t = int(np.searchsorted(p.index, ts, side="right")) - 1
     if t < L - 1 or t >= p.T:
         raise ValueError("chosen bar has no full lookback window")
-    maps, avail = predictor._maps(p, fine, np.array([t]), avail)
+    use_map = predictor.uses_map
+    maps = None
+    if use_map:
+        maps, avail = predictor._maps(p, fine, np.array([t]), avail)
     if not avail[t, a]:
         raise ValueError(f"{symbol} has no valid window/map at {p.index[t]}")
 
     nm, nb = predictor.members[0].map_channels, predictor.members[0].map_bins
+    fc_touch = fc_occ = None
     sal = {"long": np.zeros(nm), "short": np.zeros(nm)}
     attn = np.zeros(nb)
     pl, ps = np.zeros(3), np.zeros(3)
@@ -71,14 +70,20 @@ def explain_at(cfg: Config, predictor, panel: MarketPanel, fine: Optional[Market
         b = WindowDataset(Xn, avail, None, np.array([t]), L, maps=maps).get_batch(np.array([0]))
         net = module_from_trained(tm, "cpu")
         net.keep_attn = True
-        mp = b["map"].clone().requires_grad_(True)
+        mp = b["map"].clone().requires_grad_(True) if use_map else None
         out = net(b["x"], b["asset_mask"], mp)
+        if "touch_logits" in out:
+            tp = out["touch_logits"][0, a].detach().sigmoid().numpy() / k
+            op = out["occ_logits"][0, a].detach().softmax(-1).numpy() / k
+            fc_touch = tp if fc_touch is None else fc_touch + tp
+            fc_occ = op if fc_occ is None else fc_occ + op
         pls = (out["long_logits"][0, a] / tm.temp_long).softmax(-1)
         pss = (out["short_logits"][0, a] / tm.temp_short).softmax(-1)
-        for side, pr in (("long", pls), ("short", pss)):
-            g, = torch.autograd.grad(pr[CLASS_TP], mp, retain_graph=True)
-            sal[side] += (g * mp).detach()[0, a].abs().sum(0).numpy() / k
-        attn += net.last_map_attn[0, a].numpy() / k
+        if use_map:
+            for side, pr in (("long", pls), ("short", pss)):
+                g, = torch.autograd.grad(pr[CLASS_TP], mp, retain_graph=True)
+                sal[side] += (g * mp).detach()[0, a].abs().sum(0).numpy() / k
+            attn += net.last_map_attn[0, a].numpy() / k
         pl += pls.detach().numpy() / k
         ps += pss.detach().numpy() / k
         rl += float(out["long_r"][0, a]) / k
@@ -91,13 +96,53 @@ def explain_at(cfg: Config, predictor, panel: MarketPanel, fine: Optional[Market
     c = cost_r(close, sd, cfg.costs)
     ev = {"long": expected_value(pl, rl, lb.tp_r, c, cfg.strategy.ev_source),
           "short": expected_value(ps, rs, lb.tp_r, c, cfg.strategy.ev_source)}
-    return {"symbol": symbol, "time": p.index[t], "close": close, "atr": atr, "map": maps[t, a].astype(np.float32),
-            "channels": channel_names(predictor), "offsets_atr": bin_offsets_atr(predictor.map_cfg),
-            "attn": attn, "saliency": sal, "p_long": pl, "p_short": ps, "ev": ev}
+    res = {"symbol": symbol, "time": p.index[t], "close": close, "atr": atr,
+           "map": maps[t, a].astype(np.float32) if use_map else None,
+           "channels": channel_names(predictor) if use_map else [],
+           "offsets_atr": bin_offsets_atr(predictor.map_cfg),
+           "attn": attn, "saliency": sal, "p_long": pl, "p_short": ps, "ev": ev}
+    if fc_touch is not None:
+        res["forecast"] = _forecast_block(cfg, predictor, p, fine, t, a, fc_touch, fc_occ)
+    return res
+
+
+def _mean_attr(predictor, name: str) -> Optional[np.ndarray]:
+    v = [getattr(m, name) for m in predictor.members if getattr(m, name) is not None]
+    return np.mean(v, axis=0) if v else None
+
+
+def _forecast_block(cfg: Config, predictor, p: MarketPanel, fine: Optional[MarketPanel], t: int, a: int,
+                    touch: np.ndarray, occ: np.ndarray) -> dict:
+    """Predicted touch / occupancy, stored climatology and (when the future exists) the realized outcome."""
+    from ..features.future_map import build_future_targets
+
+    H = int(predictor.label_cfg.horizon_bars)
+    mcfg = predictor.map_cfg
+    off = bin_offsets_atr(mcfg)
+    blk = {"horizon": H, "touch": touch, "occ": occ, "offsets": off,
+           "clim_touch": _mean_attr(predictor, "clim_touch"), "clim_occ": _mean_attr(predictor, "clim_occ"),
+           "reach_prob": {}, "realized": None}
+    for kk in (1, 2, 3):
+        blk["reach_prob"][kk] = (float(touch[int(np.argmin(np.abs(off - kk)))]),
+                                 float(touch[int(np.argmin(np.abs(off + kk)))]))
+    if t + H <= p.T - 1:
+        s0 = max(0, t - predictor.label_cfg.atr_period - 2)
+        sub = MarketPanel(index=p.index[s0: t + H + 1], symbols=list(p.symbols), timeframe=p.timeframe,
+                          **{n: getattr(p, n)[s0: t + H + 1] for n in
+                             ("open", "high", "low", "close", "volume", "funding")})
+        fp = predictor._align(fine) if fine is not None else None
+        tg = build_future_targets(sub, fp, mcfg, predictor.label_cfg.atr_period, H)
+        i = t - s0
+        if bool(tg["ok"][i, a]):
+            blk["realized"] = {"reach_up": float(tg["reach_up"][i, a]), "reach_dn": float(tg["reach_dn"][i, a]),
+                               "occ": tg["occ"][i, a].astype(np.float64)}
+    return blk
 
 
 def top_zones(res: dict, n: int = 5) -> list[dict]:
     """Most attended price zones: price, ATR distance and the dominant channel there."""
+    if res.get("map") is None:
+        return []
     M, attn = res["map"], res["attn"]
     scale = np.maximum(np.abs(M).max(axis=0), 1e-9)  # per-channel scale so channels are comparable
     zones = []
@@ -114,6 +159,34 @@ def saliency_ranking(res: dict, side: str) -> list[tuple[str, float]]:
     return [(res["channels"][i], float(s[i])) for i in np.argsort(-s)]
 
 
+def _plot_forecast(ax, fc: dict) -> None:
+    off = fc["offsets"]
+    w = float(off[1] - off[0]) if len(off) > 1 else 1.0
+    ax.set_title(f"Where price can go in the next {fc['horizon']} bars")
+    ax2 = ax.twinx()
+    ax2.bar(off, fc["occ"][1:-1], width=w * 0.9, color="tab:blue", alpha=0.25, label="predicted time-at-price")
+    r = fc.get("realized")
+    if r is not None:
+        ax.axvspan(-r["reach_dn"], r["reach_up"], color="tab:green", alpha=0.12, label="realized range")
+        ax2.step(off, r["occ"][1:-1], where="mid", color="black", lw=0.8, label="realized time-at-price")
+    ax2.set_ylabel("share of time")
+    ax2.set_ylim(0, max(float(fc["occ"].max()), float(r["occ"].max()) if r is not None else 0.0, 1e-3) * 1.3)
+    ax.plot(off, fc["touch"], color="tab:red", lw=2, label="P(touch) predicted")
+    if fc.get("clim_touch") is not None:
+        ax.plot(off, fc["clim_touch"], color="tab:red", lw=1.2, ls="--", label="P(touch) climatology")
+    ax.axvline(0.0, color="gray", lw=0.8, ls=":")
+    ax.set_ylim(0, 1.05)
+    ax.set_xlabel("price distance from close (ATR)")
+    ax.set_ylabel("P(price touches the bin)")
+    ax.set_zorder(ax2.get_zorder() + 1)
+    ax.patch.set_visible(False)
+    h1, l1 = ax.get_legend_handles_labels()
+    h2, l2 = ax2.get_legend_handles_labels()
+    ax.legend(h1 + h2, l1 + l2, loc="upper right", fontsize=8)
+    ax.text(0.01, 0.03, f"occupancy outside the grid: below {fc['occ'][0]:.2f}  above {fc['occ'][-1]:.2f}",
+            transform=ax.transAxes, fontsize=8)
+
+
 def plot_explanation(res: dict, out_path: Path) -> Path:
     import matplotlib
 
@@ -121,32 +194,45 @@ def plot_explanation(res: dict, out_path: Path) -> Path:
     import matplotlib.pyplot as plt
 
     M, names, off = res["map"], res["channels"], res["offsets_atr"]
-    scale = np.maximum(np.abs(M).max(axis=0, keepdims=True), 1e-9)
-    img = (M / scale).T  # (channels, bins)
-    fig, ax = plt.subplots(figsize=(13, 0.45 * len(names) + 4.5))
-    ax.imshow(img, aspect="auto", cmap="viridis", origin="upper",
-              extent=(-0.5, len(off) - 0.5, len(names) - 0.5, -0.5))
-    ax.set_yticks(range(len(names)))
-    ax.set_yticklabels(names)
-    ticks = np.linspace(0, len(off) - 1, min(9, len(off))).round().astype(int)
-    ax.set_xticks(ticks)
-    ax.set_xticklabels([f"{off[i]:+.1f} ATR\n{res['close'] + off[i] * res['atr']:.6g}" for i in ticks], fontsize=8)
-    ax.set_xlabel("price distance from close (ATR) / absolute price")
-    ax.axvline((len(off) - 1) / 2, color="white", lw=0.8, ls="--")
-    ax2 = ax.twinx()
-    ax2.plot(np.arange(len(off)), res["attn"], color="red", lw=2, label="map attention")
-    ax2.set_ylabel("attention weight")
-    ax2.set_ylim(0, max(float(res["attn"].max()) * 1.2, 1e-6))
-    ax2.legend(loc="upper right")
+    fc = res.get("forecast")
+    rows = [("map", 0.45 * len(names) + 4.5)] * (M is not None) + [("fc", 4.2)] * (fc is not None)
+    fig, axes = plt.subplots(len(rows), 1, figsize=(13, sum(h for _, h in rows)),
+                             gridspec_kw={"height_ratios": [h for _, h in rows]}, squeeze=False)
+    axes = axes[:, 0]
+    title = f"{res['symbol']} @ {res['time']}  close {res['close']:.6g}  ATR {res['atr']:.4g}"
+    k = 0
+    if M is not None:
+        ax = axes[k]
+        k += 1
+        scale = np.maximum(np.abs(M).max(axis=0, keepdims=True), 1e-9)
+        img = (M / scale).T  # (channels, bins)
+        ax.imshow(img, aspect="auto", cmap="viridis", origin="upper",
+                  extent=(-0.5, len(off) - 0.5, len(names) - 0.5, -0.5))
+        ax.set_yticks(range(len(names)))
+        ax.set_yticklabels(names)
+        ticks = np.linspace(0, len(off) - 1, min(9, len(off))).round().astype(int)
+        ax.set_xticks(ticks)
+        ax.set_xticklabels([f"{off[i]:+.1f} ATR\n{res['close'] + off[i] * res['atr']:.6g}" for i in ticks], fontsize=8)
+        ax.set_xlabel("price distance from close (ATR) / absolute price")
+        ax.axvline((len(off) - 1) / 2, color="white", lw=0.8, ls="--")
+        ax2 = ax.twinx()
+        ax2.plot(np.arange(len(off)), res["attn"], color="red", lw=2, label="map attention")
+        ax2.set_ylabel("attention weight")
+        ax2.set_ylim(0, max(float(res["attn"].max()) * 1.2, 1e-6))
+        ax2.legend(loc="upper right")
+        ax.set_title(title)
 
     def line(side: str, p: np.ndarray) -> str:
         return (f"{side:5s} TP {p[CLASS_TP]:.2f}  SL {p[CLASS_SL]:.2f}  TO {1 - p[CLASS_TP] - p[CLASS_SL]:.2f}  "
                 f"EV {res['ev'][side]:+.2f}R")
 
     box = "\n".join([line("long", res["p_long"]), line("short", res["p_short"])])
-    ax.text(0.01, 0.02, box, transform=ax.transAxes, family="monospace", fontsize=9, color="black",
-            va="bottom", bbox=dict(boxstyle="round", fc="white", alpha=0.85))
-    ax.set_title(f"{res['symbol']} @ {res['time']}  close {res['close']:.6g}  ATR {res['atr']:.4g}")
+    axes[0].text(0.01, 0.02, box, transform=axes[0].transAxes, family="monospace", fontsize=9, color="black",
+                 va="bottom", bbox=dict(boxstyle="round", fc="white", alpha=0.85))
+    if fc is not None:
+        _plot_forecast(axes[k], fc)
+        if M is None:
+            axes[0].set_title(f"{title}\n{axes[0].get_title()}")
     fig.tight_layout()
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -163,12 +249,25 @@ def explain_map(cfg: Config, predictor, panel: MarketPanel, fine: Optional[Marke
     echo(f"{res['symbol']} @ {res['time']}  close {res['close']:.6g}  ATR {res['atr']:.4g}")
     for side, p in (("long", res["p_long"]), ("short", res["p_short"])):
         echo(f"  {side}: P(TP) {p[CLASS_TP]:.3f}  P(SL) {p[CLASS_SL]:.3f}  EV {res['ev'][side]:+.3f}R")
-    echo("top attended zones:")
-    for z in top_zones(res):
-        echo(f"  price {z['price']:.6g}  ({z['atr_dist']:+.2f} ATR)  attn {z['attn']:.3f}  dominant: {z['channel']}")
-    for side in ("long", "short"):
-        echo(f"channel saliency for P(TP) {side} (|grad x input| summed over bins):")
-        for name, v in saliency_ranking(res, side):
-            echo(f"  {name:24s} {v:.4g}")
+    if res["map"] is not None:
+        echo("top attended zones:")
+        for z in top_zones(res):
+            echo(f"  price {z['price']:.6g}  ({z['atr_dist']:+.2f} ATR)  attn {z['attn']:.3f}  dominant: {z['channel']}")
+        for side in ("long", "short"):
+            echo(f"channel saliency for P(TP) {side} (|grad x input| summed over bins):")
+            for name, v in saliency_ranking(res, side):
+                echo(f"  {name:24s} {v:.4g}")
+    fc = res.get("forecast")
+    if fc is not None:
+        echo(f"where price can go in the next {fc['horizon']} bars (P(touch) predicted vs climatology):")
+        off, ct = fc["offsets"], fc.get("clim_touch")
+        for kk in (1, 2, 3):
+            up, dn = fc["reach_prob"][kk]
+            cu = f" (clim {ct[int(np.argmin(np.abs(off - kk)))]:.2f})" if ct is not None else ""
+            cd = f" (clim {ct[int(np.argmin(np.abs(off + kk)))]:.2f})" if ct is not None else ""
+            echo(f"  +{kk} ATR {up:.2f}{cu}   -{kk} ATR {dn:.2f}{cd}")
+        r = fc.get("realized")
+        if r is not None:
+            echo(f"  realized: high reached {r['reach_up']:+.2f} ATR, low reached {-r['reach_dn']:+.2f} ATR")
     echo(f"wrote {png}")
     return png
