@@ -20,6 +20,8 @@ log = get_logger(__name__)
 EQUITY_COLS = ["balance", "equity", "equity_low", "equity_high", "n_pos", "floor_daily", "floor_max"]
 
 
+_OBS_EPS = pd.Timedelta(microseconds=1)
+
 @dataclass
 class BacktestResult:
     equity: pd.DataFrame  # index = bar close; EQUITY_COLS
@@ -232,7 +234,11 @@ class Backtester:
             eq_lo, eq_hi = min(eq_lo, equity), max(eq_hi, equity)
 
             # 5. firm rules
-            status = rules.update(ts_close, balance, equity, eq_lo, eq_hi)
+            # Observations are stamped 1 us before the bar close: the bar's activity belongs
+            # to the firm-day it happened in, and a bar closing exactly at the daily reset
+            # leaves its closing equity as the next day's starting reference (as firms do).
+            ts_obs = ts_close - _OBS_EPS
+            status = rules.update(ts_obs, balance, equity, eq_lo, eq_hi)
             if status is PhaseStatus.FAILED and self.stop_on_fail:
                 close_out(ts_close, "failed")
                 rows.append((balance, balance, min(balance, eq_lo), max(balance, eq_hi), 0,
@@ -252,7 +258,7 @@ class Backtester:
                     for a in np.flatnonzero(self._ok[t]):
                         preds[syms[a]] = SymbolPrediction(self._pl[t, a], self._ps[t, a],
                                                           float(self._rl[t, a]), float(self._rs[t, a]))
-                acts = engine.on_bar(ts_close, bars, preds, balance, equity, list(positions.values()), rules)
+                acts = engine.on_bar(ts_obs, bars, preds, balance, equity, list(positions.values()), rules)
                 if acts:
                     pending = [*pending, *acts]
             rows.append((balance, equity, eq_lo, eq_hi, len(positions), rules.daily_floor(), rules.max_floor()))
@@ -272,6 +278,6 @@ class Backtester:
         eq_df.index.name = "ts"
         return BacktestResult(
             equity=eq_df, trades=trades, status=rules.status, fail_reason=rules.fail_reason,
-            passed_at=rules.passed_at, start=idx[lo], end=idx[last_t] + delta, initial_balance=init,
+            passed_at=None if rules.passed_at is None else rules.passed_at + _OBS_EPS, start=idx[lo], end=idx[last_t] + delta, initial_balance=init,
             days_traded=rules.days_traded, rules_state=rules.to_dict(), firm_tz=firm.timezone,
             reset_hour=firm.reset_hour, symbols=list(syms))
