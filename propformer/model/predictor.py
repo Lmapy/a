@@ -31,6 +31,8 @@ class Predictor:
         if meta is None:
             raise FileNotFoundError(f"no model found in {d} (run `propformer train` first)")
         mcfg = ModelConfig(**meta["model_cfg"])
+        fcfg = dict(meta["feature_cfg"])
+        fcfg.setdefault("structure", False)  # models saved before structure features existed
         members = []
         for m in meta["members"]:
             members.append(TrainedModel(
@@ -39,7 +41,7 @@ class Predictor:
                 temp_long=m["temp_long"], temp_short=m["temp_short"], best_epoch=m.get("best_epoch", 0),
                 n_features=meta["n_features"], n_assets=len(meta["symbols"]),
                 clip=meta["feature_cfg"]["clip"], model_cfg=meta["model_cfg"]))
-        return cls(members, meta["symbols"], meta["timeframe"], FeatureConfig(**meta["feature_cfg"]),
+        return cls(members, meta["symbols"], meta["timeframe"], FeatureConfig(**fcfg),
                    LabelConfig(**meta["label_cfg"]), mcfg, meta, device)
 
     # ------------------------------------------------------------------
@@ -62,6 +64,10 @@ class Predictor:
 
         p = self._align(panel)
         X, avail = build_features(p, self.feature_cfg)
+        nf = self.meta.get("n_features")
+        if nf is not None and X.shape[-1] != nf:
+            raise ValueError(f"feature mismatch: model expects {nf} features but the stored feature config "
+                             f"(structure={self.feature_cfg.structure}) produces {X.shape[-1]}")
         avail = np.asarray(avail, bool) & p.valid()
         return p, np.nan_to_num(np.asarray(X, np.float32)), avail
 

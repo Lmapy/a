@@ -33,6 +33,14 @@ def compute_atr(panel: MarketPanel, period: int) -> np.ndarray:
     return _df(tr).rolling(period, min_periods=period).mean().to_numpy(dtype=np.float64)
 
 
+def feature_names(cfg: FeatureConfig) -> list[str]:
+    """Names of the feature columns build_features(panel, cfg) produces, in order."""
+    if getattr(cfg, "structure", False):
+        from .structure import structure_feature_names
+        return list(FEATURE_NAMES) + structure_feature_names(cfg)
+    return list(FEATURE_NAMES)
+
+
 def build_features(panel: MarketPanel, cfg: FeatureConfig) -> tuple[np.ndarray, np.ndarray]:
     """Return ``X`` float32 (T, A, F) and ``avail`` bool (T, A)."""
     T, A = panel.T, panel.A
@@ -87,7 +95,10 @@ def build_features(panel: MarketPanel, cfg: FeatureConfig) -> tuple[np.ndarray, 
                       ("dow_sin", np.sin(2 * np.pi * dow)), ("dow_cos", np.cos(2 * np.pi * dow))):
         feats[name] = np.repeat(arr[:, None], A, axis=1)
 
-    X = np.stack([np.asarray(feats[n], dtype=np.float64) for n in FEATURE_NAMES], axis=-1)
+    if cfg.structure:
+        from .structure import structure_features
+        feats.update(structure_features(panel, cfg))
+    X = np.stack([np.asarray(feats[n], dtype=np.float64) for n in feature_names(cfg)], axis=-1)
     avail = panel.valid() & np.isfinite(X).all(axis=-1)
     X = np.clip(np.nan_to_num(X, nan=0.0, posinf=cfg.clip, neginf=-cfg.clip), -cfg.clip, cfg.clip)
     X[~avail] = 0.0

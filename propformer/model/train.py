@@ -447,8 +447,8 @@ def train_final(cfg: Config, panel: Optional[MarketPanel] = None, arrays: Option
         log.info("final member %d/%d", k + 1, cfg.train.n_seeds)
         members.append(train_one(cfg, X, avail, labels, fold, cfg.train.seed + 7919 * (k + 1), fixed_epochs=epochs))
     try:
-        from ..features.engineering import FEATURE_NAMES
-        names = list(FEATURE_NAMES)
+        from ..features.engineering import feature_names
+        names = feature_names(cfg.features)
     except Exception:  # pragma: no cover
         names = None
     last_val = int(fold.val_idx[-1]) if len(fold.val_idx) else panel.T - 1
