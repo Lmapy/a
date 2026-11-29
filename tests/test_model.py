@@ -69,6 +69,7 @@ def test_default_param_count():
     assert 300_000 < n < 700_000
 
 
+@pytest.mark.slow
 def test_overfit_tiny_batch():
     torch.manual_seed(0)
     cfg = small_cfg()
@@ -99,6 +100,7 @@ def test_temperature_bounds():
     assert fit_temperature(lg[:3], y[:3], mask[:3]) == 1.0
 
 
+@pytest.mark.slow
 def test_train_one_end_to_end_and_predict():
     cfg = small_cfg(max_epochs=4, sample_stride=2)
     X, avail, lab = rand_data()
@@ -118,6 +120,7 @@ def test_train_one_end_to_end_and_predict():
     assert np.isnan(pl2[:, 1]).all() and np.isfinite(pl2[:, 0]).all()
 
 
+@pytest.mark.slow
 def test_walk_forward_report(tmp_path):
     cfg = small_cfg(max_epochs=2, wf_folds=2, min_train_days=5, embargo_bars=2, artifacts_dir=str(tmp_path))
     cfg.labels.horizon_bars = 4
@@ -133,6 +136,7 @@ def test_walk_forward_report(tmp_path):
     assert (tmp_path / "oos_predictions.npz").exists()
 
 
+@pytest.mark.slow
 def test_save_load_predictor(tmp_path, monkeypatch):
     import sys
     import types as pytypes

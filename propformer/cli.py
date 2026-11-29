@@ -202,8 +202,11 @@ def _build_trader(cfg: Config, mode: str, signals_only: bool = False):
 
 
 def _run_trader(cfg: Config, mode: str, signals_only: bool = False) -> int:
+    from dotenv import find_dotenv, load_dotenv
+
     from .execution.live import ConfigMismatchError
 
+    load_dotenv(find_dotenv(usecwd=True))  # API keys / Telegram settings from a .env file
     setup_logging("INFO", Path(cfg.execution.log_dir) / f"{cfg.execution.account_name}_{mode}.log")
     try:
         trader = _build_trader(cfg, mode, signals_only)
@@ -211,7 +214,7 @@ def _run_trader(cfg: Config, mode: str, signals_only: bool = False) -> int:
         raise CliError(str(e)) from e
     if trader.stopped:
         raise CliError(f"this account's state says trading stopped ({trader.stopped}). Inspect with "
-                       f"`propformer status`; delete {trader.store.path} to start a new attempt.")
+                       f"`propformer status`; run `propformer status --reset-account` to start a new attempt.")
     print(f"running {mode}{' (signals-only)' if signals_only else ''} for account "
           f"'{cfg.execution.account_name}' - Ctrl+C to stop")
     trader.run_forever()
@@ -236,17 +239,102 @@ def cmd_live(args, cfg: Config) -> int:
     return _run_trader(cfg, "live")
 
 
-def cmd_status(args, cfg: Config) -> int:
+def _mode_states(cfg: Config):
     from .execution.live import state_paths
+
+    for mode in ("live", "paper", "signals"):
+        sp, tp, bp = state_paths(cfg, mode)
+        if sp.exists():
+            yield mode, sp, tp, bp
+
+
+def _rule_view(cfg: Config, st: dict) -> Optional[dict]:
+    """Firm floors, internal (stricter) floors and worst-case room from a persisted state."""
+    from .risk.guard import RiskGuard
+    from .risk.rules import RuleTracker
+    from .types import Position
+
+    if not st.get("rules"):
+        return None
+    try:
+        rules = RuleTracker.from_dict(cfg.firm, cfg.phase_rules(), st["rules"])
+    except Exception:  # noqa: BLE001  (state written under a different firm/phase config)
+        return None
+    guard = RiskGuard(cfg)
+    book = [Position.from_dict(d) for d in st.get("book", {}).values()]
+    equity = float((st.get("last") or {}).get("equity") or rules.initial_balance)
+    d_int, m_int = guard.internal_floors(rules)
+    return {"daily_floor": rules.daily_floor(), "max_floor": rules.max_floor(), "floor": rules.floor(),
+            "internal_daily": d_int, "internal_max": m_int, "target": rules.target_equity(),
+            "room": guard.room(rules, equity, book, {}), "days": rules.days_traded}
+
+
+def _confirm(prompt: str) -> bool:
+    try:
+        return input(prompt).strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def _status_clear_halt(cfg: Config, yes: bool) -> int:
+    from .execution.state import StateStore
+
+    states = list(_mode_states(cfg))
+    if not states:
+        print("no state found - nothing to clear")
+    for mode, sp, _tp, _bp in states:
+        store = StateStore(sp)
+        st = store.load()
+        g = st.get("engine", {}).get("guard", {})
+        if not g.get("halt_reason"):
+            print(f"[{mode}] no guard halt is set")
+            continue
+        print(f"[{mode}] guard halt: {g['halt_reason']}"
+              + ("  (permanent)" if g.get("halt_perm") else f"  (until {g.get('halt_until')})"))
+        if not yes and not _confirm("Clear this halt and allow trading to resume? The halt protects the "
+                                    "account's rule limits. Type 'yes' to confirm: "):
+            print("not cleared")
+            continue
+        g.update(halt_reason=None, halt_perm=False, halt_until=None)
+        store.save(st)
+        print(f"[{mode}] halt cleared (stop the running process first, if any, then restart it)")
+    return 0
+
+
+def _status_reset_account(cfg: Config, yes: bool) -> int:
+    found = list(_mode_states(cfg))
+    if not found:
+        print("no state found - nothing to reset")
+        return 0
+    if not yes and not _confirm(f"Archive all state files of account '{cfg.execution.account_name}' so it "
+                                f"starts fresh (new phase/account)? Type 'yes' to confirm: "):
+        print("not reset")
+        return 0
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    for _mode, sp, tp, bp in found:
+        for f in (sp, tp, bp):
+            if f.exists():
+                dest = f.with_name(f"{f.stem}.{stamp}{f.suffix}.bak")
+                f.replace(dest)
+                print(f"archived {f} -> {dest}")
+    print("account state reset; the next `paper`/`live` run starts a fresh attempt")
+    return 0
+
+
+def cmd_status(args, cfg: Config) -> int:
     from .execution.state import StateStore, TradeLog
+
+    if args.clear_halt and args.reset_account:
+        raise CliError("use only one of --clear-halt / --reset-account")
+    if args.clear_halt:
+        return _status_clear_halt(cfg, args.yes)
+    if args.reset_account:
+        return _status_reset_account(cfg, args.yes)
 
     x = cfg.execution
     print(f"account '{x.account_name}' | state dir {x.state_dir} | firm {cfg.firm.name}")
     found = False
-    for mode in ("live", "paper", "signals"):
-        sp, tp, _ = state_paths(cfg, mode)
-        if not sp.exists():
-            continue
+    for mode, sp, tp, _bp in _mode_states(cfg):
         found = True
         st = StateStore(sp).load()
         r, last = st.get("rules", {}), st.get("last", {})
@@ -257,13 +345,24 @@ def cmd_status(args, cfg: Config) -> int:
               f"equity {_fmt_money(last.get('equity'))} | updated {last.get('ts', '-')}")
         print(f"  trading days {len(r.get('trading_days', []))} | high-water {_fmt_money(r.get('hwm'))} | "
               f"day start balance {_fmt_money(r.get('day_start_balance'))}")
+        v = _rule_view(cfg, st)
+        if v:
+            print(f"  firm floors: daily {_fmt_money(v['daily_floor'])} | max {_fmt_money(v['max_floor'])} "
+                  f"| binding {_fmt_money(v['floor'])}"
+                  + (f" | target {_fmt_money(v['target'])}" if v["target"] else ""))
+            print(f"  internal floors: daily {_fmt_money(v['internal_daily'])} | max "
+                  f"{_fmt_money(v['internal_max'])}")
+            print(f"  room above internal floor after worst-case open risk: {_fmt_money(v['room'])}")
         g = st.get("engine", {}).get("guard", {})
         if g.get("halt_reason"):
-            print(f"  HALTED: {g['halt_reason']}" + ("" if g.get("halt_perm") else f" until {g.get('halt_until')}"))
+            print(f"  HALTED: {g['halt_reason']}" + ("" if g.get("halt_perm") else f" until {g.get('halt_until')}")
+                  + "   (clear with `propformer status --clear-halt`)")
+        else:
+            print("  halt: none")
         book = st.get("book", {})
         print(f"  open positions: {len(book)}")
-        for s, p in book.items():
-            print(f"    {s:<10} {p['side']:<5} qty {p['qty']:g} entry {p['entry_price']:.6g} stop "
+        for sym, p in book.items():
+            print(f"    {sym:<10} {p['side']:<5} qty {p['qty']:g} entry {p['entry_price']:.6g} stop "
                   f"{p['stop_price']:.6g} tp {p.get('tp_price') or '-'}")
         trades = TradeLog(tp).read()
         if len(trades):
@@ -279,7 +378,7 @@ def cmd_status(args, cfg: Config) -> int:
               f"{m.get('trained_until')}, {len(m.get('members', []))} member(s)")
     else:
         print("\nmodel: none trained yet")
-    ok, reasons, s = check_gate(cfg)
+    ok, reasons, _s = check_gate(cfg)
     print("go-live gate: " + ("PASSED" if ok else "not passed - " + "; ".join(reasons)))
     return 0
 
@@ -365,7 +464,12 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--i-accept-the-risk", action="store_true", help="required: confirm real money is at risk")
     c.add_argument("--force", action="store_true", help="bypass the go-live gate (not recommended)")
     c.set_defaults(fn=cmd_live)
-    sub.add_parser("status", help="show account state, positions, model and gate status").set_defaults(fn=cmd_status)
+    c = sub.add_parser("status", help="show account rule state, floors, halts, positions, model and gate status")
+    c.add_argument("--clear-halt", action="store_true", help="clear a guard halt in the persisted state (asks first)")
+    c.add_argument("--reset-account", action="store_true",
+                   help="archive the state files (*.bak) so a new phase/account starts fresh (asks first)")
+    c.add_argument("--yes", action="store_true", help="skip the confirmation prompt")
+    c.set_defaults(fn=cmd_status)
     c = sub.add_parser("demo", help="synthetic end-to-end run in a temporary directory")
     c.add_argument("--dir", default=None, help="keep artifacts here instead of a temp directory")
     c.set_defaults(fn=cmd_demo)
@@ -375,6 +479,11 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Optional[list[str]] = None) -> int:
     """Console entry point. Returns the exit code (and exits with it when run as a process)."""
     from_process = argv is None
+    for stream in (sys.stdout, sys.stderr):  # Windows consoles may use a legacy codepage
+        try:
+            stream.reconfigure(errors="replace")
+        except (AttributeError, ValueError):
+            pass
     args = build_parser().parse_args(argv)
     setup_logging("DEBUG" if args.verbose else "INFO")
     fn: Callable = args.fn

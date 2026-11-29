@@ -33,4 +33,6 @@ include = ["propformer*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["slow: longer end-to-end tests"]
+pythonpath = ["."]
+addopts = "-m 'not slow'"
+markers = ["slow: longer tests; run with pytest -m slow"]

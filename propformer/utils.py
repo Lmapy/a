@@ -8,6 +8,7 @@ import random
 import re
 import sys
 import tempfile
+import time
 from pathlib import Path
 from typing import Any
 
@@ -150,7 +151,14 @@ def atomic_write_json(path: str | Path, obj: Any) -> None:
             json.dump(obj, fh, indent=2, default=str)
             fh.flush()
             os.fsync(fh.fileno())
-        os.replace(tmp, path)
+        for attempt in range(8):  # Windows: replace fails while another process has the target open
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == 7:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
