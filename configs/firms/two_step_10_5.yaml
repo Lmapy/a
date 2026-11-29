@@ -1,0 +1,38 @@
+# Classic two-step evaluation (EXAMPLE VALUES - copy this file and enter YOUR firm's exact rules).
+# Daily loss: 5% of the INITIAL balance, measured from the balance at the daily reset.
+# Max loss: static 10% below the initial balance.
+name: example-two-step-10-5
+account_size: 100000
+timezone: UTC          # timezone of the firm's daily reset
+reset_hour: 0
+phases:
+  - name: phase1
+    profit_target_pct: 10.0
+    daily_loss_pct: 5.0
+    daily_loss_basis: initial
+    daily_loss_reference: balance
+    max_loss_pct: 10.0
+    max_loss_type: static
+    min_trading_days: 5
+    max_calendar_days: null
+  - name: phase2
+    profit_target_pct: 5.0
+    daily_loss_pct: 5.0
+    daily_loss_basis: initial
+    daily_loss_reference: balance
+    max_loss_pct: 10.0
+    max_loss_type: static
+    min_trading_days: 5
+    max_calendar_days: null
+funded:
+  name: funded
+  profit_target_pct: null
+  daily_loss_pct: 5.0
+  daily_loss_basis: initial
+  daily_loss_reference: balance
+  max_loss_pct: 10.0
+  max_loss_type: static
+max_risk_per_trade_pct: null
+stop_loss_required: true
+max_leverage: null
+notes: "Example only. Verify every number against your firm's current rulebook."

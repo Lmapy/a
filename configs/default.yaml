@@ -1,0 +1,51 @@
+# PropFormer main config. Every field and its default lives in propformer/config.py
+# (`propformer init-config` writes a fully expanded copy). Override any value on the
+# command line:  propformer --set risk.base_risk_pct=0.4 --set train.max_epochs=10 train
+firm_preset: firms/two_step_10_5.yaml   # <-- point this at YOUR firm's rules
+
+data:
+  source: binance_vision        # free bulk history, no API key needed
+  symbols: [BTCUSDT, ETHUSDT, SOLUSDT, XRPUSDT, BNBUSDT, DOGEUSDT, ADAUSDT, AVAXUSDT, LINKUSDT, LTCUSDT]
+  timeframe: 1h
+  start: "2021-01-01"
+  end: null                     # null = up to the latest available data
+
+labels:                         # the trade structure the model learns AND the bot executes
+  atr_period: 24
+  sl_atr_mult: 1.5              # stop = 1.5 x ATR
+  tp_atr_mult: 3.0              # take profit = 3 x ATR (2R)
+  horizon_bars: 48              # time exit after 48 bars
+
+model:
+  kind: transformer             # or "linear" for the honest baseline
+  lookback: 168
+  d_model: 96
+
+train:
+  device: auto                  # cuda / mps / cpu picked automatically
+  max_epochs: 30
+  wf_folds: 4
+  n_seeds: 1                    # 3 recommended before going live (ensemble)
+
+strategy:
+  min_ev_r: 0.10                # only trade when expected value >= 0.10 R after costs
+  min_p_tp: 0.35
+
+risk:
+  mode: challenge               # challenge | funded
+  phase_index: 0                # 0 = phase 1, 1 = phase 2
+  base_risk_pct: 0.5            # % of the initial balance risked per trade
+  max_open_risk_pct: 2.0
+  daily_loss_buffer: 0.6        # use at most 60% of the firm's daily loss allowance
+  max_loss_buffer: 0.75         # use at most 75% of the firm's max loss allowance
+  soft_daily_stop_pct: 2.0      # stop for the day after -2%
+
+costs:                          # set to your account's real fees
+  taker_fee: 0.00055
+  maker_fee: 0.0002
+  slippage: 0.0002
+
+execution:
+  exchange: bybit               # ccxt id of the exchange your prop account runs on
+  testnet: false
+  account_name: default

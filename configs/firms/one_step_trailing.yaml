@@ -1,0 +1,30 @@
+# One-step evaluation with a TRAILING max drawdown (EXAMPLE VALUES).
+# Daily loss: 4% of the day-start reference (higher of balance/equity).
+# Max loss: 6% trailing the equity high-water mark intraday, locked once it reaches the initial balance.
+name: example-one-step-trailing
+account_size: 100000
+timezone: UTC
+reset_hour: 0
+phases:
+  - name: phase1
+    profit_target_pct: 10.0
+    daily_loss_pct: 4.0
+    daily_loss_basis: day_start
+    daily_loss_reference: max_balance_equity
+    max_loss_pct: 6.0
+    max_loss_type: trailing_intraday
+    max_loss_basis: initial
+    trailing_lock_at_initial: true
+    min_trading_days: 5
+funded:
+  name: funded
+  profit_target_pct: null
+  daily_loss_pct: 4.0
+  daily_loss_basis: day_start
+  daily_loss_reference: max_balance_equity
+  max_loss_pct: 6.0
+  max_loss_type: trailing_intraday
+  max_loss_basis: initial
+  trailing_lock_at_initial: true
+stop_loss_required: true
+notes: "Example only. Verify every number against your firm's current rulebook."

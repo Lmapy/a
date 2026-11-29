@@ -1,0 +1,36 @@
+# Two-step evaluation typical of crypto-perp firms (EXAMPLE VALUES).
+# Daily loss: 5% of the higher of balance/equity at the daily reset (floating PnL counts).
+# Max loss: static 10%. Mandatory stop loss, capped risk per trade.
+name: example-crypto-two-step
+account_size: 100000
+timezone: UTC
+reset_hour: 0
+phases:
+  - name: phase1
+    profit_target_pct: 10.0
+    daily_loss_pct: 5.0
+    daily_loss_basis: day_start
+    daily_loss_reference: max_balance_equity
+    max_loss_pct: 10.0
+    max_loss_type: static
+    min_trading_days: 10
+  - name: phase2
+    profit_target_pct: 5.0
+    daily_loss_pct: 5.0
+    daily_loss_basis: day_start
+    daily_loss_reference: max_balance_equity
+    max_loss_pct: 10.0
+    max_loss_type: static
+    min_trading_days: 10
+funded:
+  name: funded
+  profit_target_pct: null
+  daily_loss_pct: 5.0
+  daily_loss_basis: day_start
+  daily_loss_reference: max_balance_equity
+  max_loss_pct: 10.0
+  max_loss_type: static
+max_risk_per_trade_pct: 3.0
+stop_loss_required: true
+max_leverage: 100
+notes: "Example only. Verify every number against your firm's current rulebook."
