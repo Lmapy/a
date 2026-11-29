@@ -7,6 +7,7 @@ import torch
 from torch import nn
 
 from ..config import ModelConfig
+from .forecast import LOGSIG_HI, LOGSIG_LO
 
 
 def _encoder(d: int, heads: int, ff: int, layers: int, dropout: float) -> nn.TransformerEncoder:
@@ -72,11 +73,26 @@ class MapForecastHead(nn.Module):
         return o[..., 0], occ
 
 
+class ReachHead(nn.Module):
+    """Parametric forecast: log-normal reach of the next-H-bars high / low (ATR) -> (mu, log sigma) per side."""
+
+    def __init__(self, d: int, cfg: ModelConfig) -> None:
+        super().__init__()
+        self.net = nn.Sequential(nn.Linear(2 * d, d), nn.GELU(), nn.Dropout(cfg.dropout), nn.Linear(d, 4))
+
+    def forward(self, z: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """z (B, A, 2d) -> reach_mu (B, A, 2), reach_logsig (B, A, 2) for [up, dn]."""
+        o = self.net(z)
+        return o[..., 0:2], o[..., 2:4].clamp(LOGSIG_LO, LOGSIG_HI)
+
+
 class PropFormer(nn.Module):
     def __init__(self, n_features: int, n_assets: int, cfg: ModelConfig, map_channels: int = 0,
-                 map_bins: int = 0, forecast: bool = False, forecast_bins: int = 0) -> None:
+                 map_bins: int = 0, forecast: bool = False, forecast_bins: int = 0,
+                 forecast_kind: str = "bins") -> None:
         super().__init__()
         self.map_channels, self.map_bins = int(map_channels), int(map_bins)
+        self.forecast_kind = forecast_kind
         self.keep_attn = False
         self.last_map_attn: Optional[torch.Tensor] = None
         self.cfg, self.F, self.A = cfg, n_features, n_assets
@@ -100,7 +116,11 @@ class PropFormer(nn.Module):
             return nn.Sequential(nn.Linear(2 * d, d), nn.GELU(), nn.Dropout(cfg.dropout), nn.Linear(d, 3))
 
         fb = int(map_bins or forecast_bins)
-        self.forecast_head = MapForecastHead(d, fb, cfg) if forecast and fb > 0 else None
+        self.forecast_head: Optional[nn.Module] = None
+        if forecast and forecast_kind == "reach":
+            self.forecast_head = ReachHead(d, cfg)
+        elif forecast and fb > 0:
+            self.forecast_head = MapForecastHead(d, fb, cfg)
         self.long_head, self.short_head = mlp(), mlp()
         self.long_reg, self.short_reg = nn.Linear(2 * d, 1), nn.Linear(2 * d, 1)
 
@@ -135,7 +155,10 @@ class PropFormer(nn.Module):
             "long_r": self.long_reg(z).squeeze(-1), "short_r": self.short_reg(z).squeeze(-1),
         }
         if self.forecast_head is not None:
-            out["touch_logits"], out["occ_logits"] = self.forecast_head(z, tok)
+            if isinstance(self.forecast_head, ReachHead):
+                out["reach_mu"], out["reach_logsig"] = self.forecast_head(z)
+            else:
+                out["touch_logits"], out["occ_logits"] = self.forecast_head(z, tok)
         return out
 
 
@@ -143,7 +166,8 @@ class LinearBaseline(nn.Module):
     """Linear model on last-bar features and window mean (honest baseline)."""
 
     def __init__(self, n_features: int, n_assets: int, cfg: ModelConfig, map_channels: int = 0,
-                 map_bins: int = 0, forecast: bool = False, forecast_bins: int = 0) -> None:
+                 map_bins: int = 0, forecast: bool = False, forecast_bins: int = 0,
+                 forecast_kind: str = "bins") -> None:
         super().__init__()
         self.map_channels, self.map_bins = 0, 0  # forecast is ignored by the linear baseline
         self.lin = nn.Linear(2 * n_features, 8)
@@ -155,6 +179,7 @@ class LinearBaseline(nn.Module):
 
 
 def build_model(cfg: ModelConfig, n_features: int, n_assets: int, map_channels: int = 0,
-                map_bins: int = 0, forecast: bool = False, forecast_bins: int = 0) -> nn.Module:
+                map_bins: int = 0, forecast: bool = False, forecast_bins: int = 0,
+                forecast_kind: str = "bins") -> nn.Module:
     cls = LinearBaseline if cfg.kind == "linear" else PropFormer
-    return cls(n_features, n_assets, cfg, map_channels, map_bins, forecast, forecast_bins)
+    return cls(n_features, n_assets, cfg, map_channels, map_bins, forecast, forecast_bins, forecast_kind)

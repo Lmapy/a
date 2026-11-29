@@ -26,7 +26,7 @@ log = get_logger(__name__)
 STRUCT_CHANNELS = ["res_unbroken", "sup_unbroken", "flip_support", "flip_resistance"]
 FINE_MAX_WINDOW_NS = int(pd.Timedelta(days=7).value)
 LAYER_CLIP = 3.0
-FORECAST_FIELDS = {"forecast", "forecast_weight", "importance"}  # not part of the input map (cache key)
+FORECAST_FIELDS = {"forecast", "forecast_weight", "importance", "forecast_calibrate", "forecast_kind"}  # not part of the input map (cache key)
 
 
 def map_channel_names(mcfg: MapConfig) -> list[str]:

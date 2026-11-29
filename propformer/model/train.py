@@ -19,6 +19,8 @@ from ..features.market_map import bin_offsets_atr
 from ..types import CLASS_SL, CLASS_TP, Labels, MarketPanel, PredictionSet
 from ..utils import read_json, atomic_write_json, get_logger, resolve_device, set_seed, timeframe_to_seconds
 from .dataset import Fold, WindowDataset, final_split, walk_forward_splits
+from .forecast import (MIN_CALIB_ROWS, fit_lambda_occ, fit_lambda_touch, forecast_probs, has_forecast, is_reach,
+                       reach_target)
 from .transformer import build_model
 
 log = get_logger(__name__)
@@ -50,6 +52,9 @@ class TrainedModel:
     forecast_bins: int = 0
     clim_touch: Optional[np.ndarray] = None  # (bins,) train-split touch base rate
     clim_occ: Optional[np.ndarray] = None  # (bins + 2,) train-split mean occupancy
+    forecast_kind: str = "bins"  # "bins" | "reach"
+    lambda_touch: float = 1.0  # validation shrink of P(touch) toward clim_touch (1 = uncalibrated)
+    lambda_occ: float = 1.0  # same for the occupancy (bins kind only)
 
 
 # --------------------------------------------------------------------------- setup helpers
@@ -170,13 +175,20 @@ def compute_loss(out: dict, batch: dict, cfg: Config, smoothing: Optional[float]
         for s in ("long", "short"):
             tgt = batch[f"r_{s}"].clamp(REG_CLIP_LO, hi)
             loss = loss + tc.reg_loss_weight * (F.smooth_l1_loss(out[f"{s}_r"], tgt, reduction="none") * mf).sum() / den
-    if "touch_logits" in out and "fut_mask" in batch:
+    if has_forecast(out) and "fut_mask" in batch:
         loss = loss + cfg.market_map.forecast_weight * forecast_loss(out, batch, cfg)
     return loss
 
 
 def forecast_loss(out: dict, batch: dict, cfg: Config) -> torch.Tensor:
-    """Touch BCE (mean over bins) + occupancy cross-entropy, averaged over the forecast-masked (B, A)."""
+    """Touch BCE (mean over bins) + occupancy cross-entropy, averaged over the forecast-masked (B, A).
+    Reach kind: Gaussian NLL of log(reach + eps) per side (mean over the two sides)."""
+    if is_reach(out):
+        mu, ls = out["reach_mu"], out["reach_logsig"]
+        y = torch.stack([reach_target(batch["reach_up"]), reach_target(batch["reach_dn"])], dim=-1).to(mu.dtype)
+        nll = (ls + 0.5 * ((y - mu) / ls.exp()) ** 2).mean(-1)  # constant 0.5 log(2 pi) omitted
+        fm = batch["fut_mask"].to(mu.dtype)
+        return (nll * fm).sum() / fm.sum().clamp_min(1.0)
     tl = out["touch_logits"]
     off = torch.as_tensor(bin_offsets_atr(cfg.market_map), dtype=tl.dtype, device=tl.device)
     if off.shape[0] != tl.shape[-1]:
@@ -209,7 +221,7 @@ def _collect(model: torch.nn.Module, ds: WindowDataset, device, batch_size: int,
             mp = b["map"].to(device) if "map" in b else None
         off += len(b["t"])
         out = model(b["x"].to(device), b["asset_mask"].to(device), mp)
-        for k in keys + [k for k in ("touch_logits", "occ_logits") if k in out]:
+        for k in keys + [k for k in ("touch_logits", "occ_logits", "reach_mu", "reach_logsig") if k in out]:
             acc.setdefault(k, []).append(out[k].float().cpu())
         for k in _TRADE_KEYS + tuple(k for k in _FUT_KEYS if k in b):
             acc.setdefault(k, []).append(b[k])
@@ -285,7 +297,8 @@ def train_one(cfg: Config, X: np.ndarray, avail: np.ndarray, labels: Labels, fol
     clim_touch = clim_occ = None
     if use_fc:
         clim_touch, clim_occ = climatology(tr, cfg.market_map)
-    model = build_model(cfg.model, Fn, A, mch, mbins, use_fc, fbins).to(device)
+    fkind = cfg.market_map.forecast_kind if use_fc else "bins"
+    model = build_model(cfg.model, Fn, A, mch, mbins, use_fc, fbins, fkind).to(device)
     opt = torch.optim.AdamW(model.parameters(), lr=tc.lr, weight_decay=tc.weight_decay)
     spe = tr.n_batches(tc.batch_size)
     n_epochs = int(fixed_epochs) if fixed_epochs else tc.max_epochs
@@ -340,6 +353,14 @@ def train_one(cfg: Config, X: np.ndarray, avail: np.ndarray, labels: Labels, fol
         tl = fit_temperature(c["long_logits"], c["y_long"], c["label_mask"])
         tsh = fit_temperature(c["short_logits"], c["y_short"], c["label_mask"])
     vm = _val_stats(c, cfg)
+    lam_t = lam_o = 1.0
+    if use_fc and cfg.market_map.forecast_calibrate:
+        vf = WindowDataset(Xn, avail, labels, fold.val_idx[::stride], L, 0.0, train=False, maps=maps, future=future)
+        cf = _collect(model, vf, device, tc.batch_size * 2)
+        if cf and has_forecast(cf):
+            lam_t, lam_o = fit_forecast_lambdas(cf, cfg.market_map, clim_touch, clim_occ)
+        vm.update(forecast_lambda_touch=lam_t, forecast_lambda_occ=lam_o)
+        log.info("forecast calibration (validation): lambda_touch %.2f lambda_occ %.2f", lam_t, lam_o)
     vm.update(temp_long=tl, temp_short=tsh, n_val=len(va), n_train=len(tr))
     return TrainedModel(
         state_dict={k: v.detach().cpu().clone() for k, v in model.state_dict().items()},
@@ -347,7 +368,19 @@ def train_one(cfg: Config, X: np.ndarray, avail: np.ndarray, labels: Labels, fol
         best_epoch=best_epoch, val_metrics=vm, n_features=Fn, n_assets=A, clip=cfg.features.clip,
         model_cfg=cfg.model.model_dump(), map_channels=mch, map_bins=mbins,
         forecast=use_fc, forecast_bins=fbins, clim_touch=clim_touch, clim_occ=clim_occ,
+        forecast_kind=fkind, lambda_touch=lam_t, lambda_occ=lam_o,
     )
+
+
+def fit_forecast_lambdas(c: dict, mcfg, clim_touch, clim_occ) -> tuple[float, float]:
+    """(lambda_touch, lambda_occ) fitted on a collected validation set (masked by ``fut_mask``).
+    lambda_occ is 1.0 for the reach kind (no occupancy output)."""
+    if int(c["fut_mask"].sum()) < MIN_CALIB_ROWS:
+        return 1.0, 1.0
+    P, Y, Q, T = _forecast_core(c, mcfg, None, None)
+    lam_t = fit_lambda_touch(P, Y, clim_touch)
+    lam_o = fit_lambda_occ(Q, T, clim_occ) if Q is not None else 1.0
+    return lam_t, lam_o
 
 
 def climatology(ds: WindowDataset, mcfg) -> tuple[np.ndarray, np.ndarray]:
@@ -366,7 +399,7 @@ def module_from_trained(tm: TrainedModel, device=None) -> torch.nn.Module:
     from ..config import ModelConfig
 
     m = build_model(ModelConfig(**tm.model_cfg), tm.n_features, tm.n_assets, tm.map_channels, tm.map_bins,
-                    tm.forecast, tm.forecast_bins)
+                    tm.forecast, tm.forecast_bins, tm.forecast_kind)
     m.load_state_dict(tm.state_dict)
     return m.to(device or "cpu").eval()
 
@@ -374,12 +407,13 @@ def module_from_trained(tm: TrainedModel, device=None) -> torch.nn.Module:
 # --------------------------------------------------------------------------- inference
 def predict_arrays(models: list[TrainedModel], X: np.ndarray, avail: np.ndarray, t_indices: np.ndarray,
                    lookback: int, device=None, batch_size: int = 256, maps: Optional[np.ndarray] = None,
-                   forecast_out: Optional[dict] = None):
+                   forecast_out: Optional[dict] = None, map_cfg=None):
     """Ensemble prediction -> (p_long (n,A,3), p_short (n,A,3), r_long (n,A), r_short (n,A)).
 
     Rows follow ``t_indices``; NaN where the asset is masked (or t is unusable). If ``forecast_out`` is a
     dict and the models have the forecast head it receives ``touch`` (n,A,bins) and ``occ`` (n,A,bins+2)
-    probabilities (ensemble mean, temperature-free, NaN where masked)."""
+    probabilities (ensemble mean of the validation-calibrated per-member forecasts, NaN where masked; no
+    ``occ`` for the reach kind). ``map_cfg`` (the price grid) is needed for that."""
     device = device or torch.device("cpu")
     t_indices = np.asarray(t_indices, dtype=np.int64)
     n, A = len(t_indices), X.shape[1]
@@ -397,7 +431,12 @@ def predict_arrays(models: list[TrainedModel], X: np.ndarray, avail: np.ndarray,
         net = module_from_trained(tm, device)
         outs = {"pl": [], "ps": [], "rl": [], "rs": []}
         if forecast_out is not None and tm.forecast:
-            outs.update(tp=[], op=[])
+            outs["tp"] = []
+            if tm.forecast_kind != "reach":
+                outs["op"] = []
+            if map_cfg is None:
+                raise ValueError("predict_arrays needs map_cfg to return forecasts")
+            off = bin_offsets_atr(map_cfg)
         with torch.inference_mode():
             for b in ds.iter_batches(batch_size):
                 o = net(b["x"].to(device), b["asset_mask"].to(device),
@@ -407,8 +446,10 @@ def predict_arrays(models: list[TrainedModel], X: np.ndarray, avail: np.ndarray,
                 outs["rl"].append(o["long_r"].float().cpu())
                 outs["rs"].append(o["short_r"].float().cpu())
                 if "tp" in outs:
-                    outs["tp"].append(o["touch_logits"].float().sigmoid().cpu())
-                    outs["op"].append(o["occ_logits"].float().softmax(-1).cpu())
+                    tp_, op_ = forecast_probs(o, off, tm.lambda_touch, tm.lambda_occ, tm.clim_touch, tm.clim_occ)
+                    outs["tp"].append(tp_.cpu())
+                    if op_ is not None:
+                        outs["op"].append(op_.cpu())
         cur = {k: torch.cat(v).numpy() for k, v in outs.items()} if outs["pl"] else None
         if cur is None:
             return pl, ps, rl, rs
@@ -422,6 +463,8 @@ def predict_arrays(models: list[TrainedModel], X: np.ndarray, avail: np.ndarray,
         dst[pos] = v
     if forecast_out is not None and "tp" in acc:
         for src, name in (("tp", "touch"), ("op", "occ")):
+            if src not in acc:
+                continue
             v = np.where(am[..., None], acc[src] / k, np.nan).astype(np.float32)
             full = np.full((n,) + v.shape[1:], np.nan, np.float32)
             full[pos] = v
@@ -514,36 +557,56 @@ def _corr(a: np.ndarray, b: np.ndarray) -> float:
     return float(np.corrcoef(a, b)[0, 1])
 
 
-def _forecast_core(c: dict, mcfg) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Masked flat arrays: P (m, bins) touch prob, Y (m, bins) touch target, per-sample occ CE."""
+def _forecast_core(c: dict, mcfg, clim_touch, clim_occ, lam_touch: float = 1.0, lam_occ: float = 1.0):
+    """Masked flat arrays: P (m, bins) touch prob, Y (m, bins) touch target, Q (m, bins + 2) occupancy prob and
+    T the occupancy target (Q, T None for the reach kind). Probabilities are calibrated with the lambdas
+    (1.0 = raw model output)."""
     m = c["fut_mask"]
     off = bin_offsets_atr(mcfg)
-    P = c["touch_logits"][m].sigmoid().double().numpy()
+    sel = {k: v[m] for k, v in c.items() if k in ("touch_logits", "occ_logits", "reach_mu", "reach_logsig")}
+    P, Q = forecast_probs(sel, off, lam_touch, lam_occ, clim_touch, clim_occ)
     Y = touch_targets(c["reach_up"][m].numpy(), c["reach_dn"][m].numpy(), off).astype(np.float64)
-    ce = (-(c["occ"][m] * c["occ_logits"][m].log_softmax(-1)).sum(-1)).double().numpy()
-    return P, Y, ce
+    T = None if Q is None else c["occ"][m].double().numpy()
+    return P.double().numpy(), Y, None if Q is None else Q.double().numpy(), T
 
 
-def forecast_metrics(c: dict, mcfg, clim_touch: np.ndarray, clim_occ: np.ndarray) -> dict:
-    """OOS skill of the forecast head on a collected test set (masked by ``fut_mask``)."""
+def _brier_bss(P: np.ndarray, Y: np.ndarray, ct: np.ndarray, near: np.ndarray) -> tuple[float, float, float, float]:
+    b, bc = float(((P - Y) ** 2).mean()), float(((ct - Y) ** 2).mean())
+    bn, bcn = float(((P - Y)[:, near] ** 2).mean()), float(((ct - Y)[:, near] ** 2).mean())
+    return b, bc, 1 - b / bc if bc > 0 else float("nan"), 1 - bn / bcn if bcn > 0 else float("nan")
+
+
+def _occ_ce(Q: np.ndarray, T: np.ndarray) -> float:
+    return float((-(T * np.log(np.clip(Q, 1e-9, None))).sum(-1)).mean())
+
+
+def forecast_metrics(c: dict, mcfg, clim_touch: np.ndarray, clim_occ: np.ndarray, lam_touch: float = 1.0,
+                     lam_occ: float = 1.0) -> dict:
+    """OOS skill of the forecast head on a collected test set (masked by ``fut_mask``).
+
+    Headline numbers use the calibrated probabilities (lambda shrink toward the climatology); the
+    uncalibrated ones are reported as ``touch_bss_raw``, ``touch_bss_near_raw``, ``occ_skill_raw``.
+    The reach kind has no occupancy output (no ``occ_*`` keys)."""
     off = bin_offsets_atr(mcfg)
     m = c["fut_mask"]
     n = int(m.sum())
     out: dict = {"n": n}
     if n == 0:
         return out
-    P, Y, ce = _forecast_core(c, mcfg)
+    P, Y, Q, T = _forecast_core(c, mcfg, clim_touch, clim_occ, lam_touch, lam_occ)
+    P0, _, Q0, _ = _forecast_core(c, mcfg, clim_touch, clim_occ)
     ct = np.asarray(clim_touch, np.float64)[None, :]
-    b, bc = float(((P - Y) ** 2).mean()), float(((ct - Y) ** 2).mean())
     near = np.abs(off) <= NEAR_ATR
-    bn, bcn = float(((P - Y)[:, near] ** 2).mean()), float(((ct - Y)[:, near] ** 2).mean())
-    co = np.clip(np.asarray(clim_occ, np.float64), 1e-6, None)
-    co = co / co.sum()
-    occ_t = c["occ"][m].double().numpy()
-    ce_c = float((-(occ_t * np.log(co)[None, :]).sum(-1)).mean())
-    out.update(touch_brier=b, touch_brier_clim=bc, touch_bss=1 - b / bc if bc > 0 else float("nan"),
-               touch_bss_near=1 - bn / bcn if bcn > 0 else float("nan"),
-               occ_ce=float(ce.mean()), occ_ce_clim=ce_c, occ_skill=1 - float(ce.mean()) / ce_c)
+    b, bc, bss, bssn = _brier_bss(P, Y, ct, near)
+    _, _, bss0, bssn0 = _brier_bss(P0, Y, ct, near)
+    out.update(touch_brier=b, touch_brier_clim=bc, touch_bss=bss, touch_bss_near=bssn,
+               touch_bss_raw=bss0, touch_bss_near_raw=bssn0, lambda_touch=float(lam_touch))
+    if Q is not None:
+        co = np.clip(np.asarray(clim_occ, np.float64), 1e-6, None)
+        co = co / co.sum()
+        ce, ce0, ce_c = _occ_ce(Q, T), _occ_ce(Q0, T), _occ_ce(np.broadcast_to(co, T.shape), T)
+        out.update(occ_ce=ce, occ_ce_clim=ce_c, occ_skill=1 - ce / ce_c, occ_skill_raw=1 - ce0 / ce_c,
+                   lambda_occ=float(lam_occ))
     for k in AUC_KS:
         ju, jd = int(np.argmin(np.abs(off - k))), int(np.argmin(np.abs(off + k)))
         out[f"auc_up{k}"] = auc_score(P[:, ju], Y[:, ju])
@@ -560,18 +623,19 @@ def _trade_loss0(c: dict, cfg: Config) -> float:
 
 
 def permutation_importance(model: torch.nn.Module, ds: WindowDataset, device, batch_size: int, cfg: Config,
-                           names: list[str], base: dict, clim_touch=None, clim_occ=None, seed: int = 0) -> dict:
+                           names: list[str], base: dict, clim_touch=None, clim_occ=None, seed: int = 0,
+                           lam_touch: float = 1.0, lam_occ: float = 1.0) -> dict:
     """Shuffle each map layer (and all layers: "ALL") across the test samples of every asset and report
     the loss / Brier / occupancy-CE increase vs the unpermuted model."""
     Mt = ds.maps[ds.t]  # (n, A, bins, C)
     n, A = Mt.shape[:2]
-    has_fc = "touch_logits" in base and clim_touch is not None
+    has_fc = has_forecast(base) and clim_touch is not None
 
     def stats(c: dict) -> dict:
         d = {"trade_loss": _trade_loss0(c, cfg)}
         if has_fc:
-            fm = forecast_metrics(c, cfg.market_map, clim_touch, clim_occ)
-            d["touch_brier"], d["occ_ce"] = fm.get("touch_brier", float("nan")), fm.get("occ_ce", float("nan"))
+            fm = forecast_metrics(c, cfg.market_map, clim_touch, clim_occ, lam_touch, lam_occ)
+            d["touch_brier"], d["occ_ce"] = fm.get("touch_brier", float("nan")), fm.get("occ_ce")
         return d
 
     b0 = stats(base)
@@ -588,7 +652,8 @@ def permutation_importance(model: torch.nn.Module, ds: WindowDataset, device, ba
         res[name] = {"d_trade_loss": s1["trade_loss"] - b0["trade_loss"]}
         if has_fc:
             res[name]["d_touch_brier"] = s1["touch_brier"] - b0["touch_brier"]
-            res[name]["d_occ_ce"] = s1["occ_ce"] - b0["occ_ce"]
+            if b0["occ_ce"] is not None:  # reach kind: no occupancy
+                res[name]["d_occ_ce"] = s1["occ_ce"] - b0["occ_ce"]
     return res
 
 
@@ -623,13 +688,15 @@ def _fold_forecast_eval(cfg: Config, members: list[TrainedModel], X, avail, labe
         bs = cfg.train.batch_size * 2
         base = _collect(net, ds, device, bs)
         if want_fc:
-            fcs.append(forecast_metrics(base, cfg.market_map, tm.clim_touch, tm.clim_occ))
+            fcs.append(forecast_metrics(base, cfg.market_map, tm.clim_touch, tm.clim_occ,
+                                        tm.lambda_touch, tm.lambda_occ))
         if want_imp:
             from ..features.market_map import map_channel_names
 
             imps.append(permutation_importance(net, ds, device, bs, cfg, list(map_channel_names(cfg.market_map)),
                                                base, tm.clim_touch if want_fc else None,
-                                               tm.clim_occ if want_fc else None))
+                                               tm.clim_occ if want_fc else None,
+                                               lam_touch=tm.lambda_touch, lam_occ=tm.lambda_occ))
     return _mean_dicts(fcs), _mean_dicts(imps)
 
 
@@ -669,7 +736,8 @@ def run_walk_forward(cfg: Config, panel: Optional[MarketPanel] = None, arrays: O
         if fcm is not None:
             rec["forecast"] = fcm
             fc_folds.append(fcm)
-            log.info("fold %d forecast: touch BSS %s occ skill %s", k, fcm.get("touch_bss"), fcm.get("occ_skill"))
+            log.info("fold %d forecast: touch BSS %s (raw %s) occ skill %s lambda %s", k, fcm.get("touch_bss"),
+                     fcm.get("touch_bss_raw"), fcm.get("occ_skill"), fcm.get("lambda_touch"))
         if imp is not None:
             rec["importance"] = imp
         log.info("fold %d: test loss %s acc %s trades %s", k, rec["test_loss"], rec["test_acc"], rec["trades"])
@@ -699,11 +767,15 @@ def save_members(cfg: Config, members: list[TrainedModel], out_dir: Path, symbol
     fc = bool(members[0].forecast)
     if fc:
         meta["forecast"], meta["forecast_bins"] = True, members[0].forecast_bins
+        meta["forecast_kind"] = members[0].forecast_kind
+        meta["forecast_lambda_touch"] = float(np.mean([m.lambda_touch for m in members]))
+        meta["forecast_lambda_occ"] = float(np.mean([m.lambda_occ for m in members]))
         for key, attr in (("forecast_clim_touch", "clim_touch"), ("forecast_clim_occ", "clim_occ")):
             meta[key] = np.mean([getattr(m, attr) for m in members], axis=0).tolist()
     if mch > 0 or fc:
         meta["market_map"] = cfg.market_map.model_dump(
-            exclude=None if (fc or cfg.market_map.importance) else {"forecast", "forecast_weight", "importance"})
+            exclude=None if (fc or cfg.market_map.importance) else {
+                "forecast", "forecast_weight", "importance", "forecast_calibrate", "forecast_kind"})
     if mch > 0:
         try:
             from ..features.market_map import map_channel_names
@@ -716,6 +788,7 @@ def save_members(cfg: Config, members: list[TrainedModel], out_dir: Path, symbol
             "file": f"member_{k}.pt", "norm_mean": m.norm_mean.tolist(), "norm_std": m.norm_std.tolist(),
             "temp_long": m.temp_long, "temp_short": m.temp_short, "best_epoch": m.best_epoch,
             "val_metrics": _jsonable(m.val_metrics),
+            **({"lambda_touch": m.lambda_touch, "lambda_occ": m.lambda_occ} if fc else {}),
         })
     atomic_write_json(out_dir / "meta.json", meta)
     return out_dir

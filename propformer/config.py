@@ -115,6 +115,8 @@ class MapConfig(_Base):
     # enabled (head also sees the bin tokens) or disabled (head sees the asset representation only).
     forecast: bool = False
     forecast_weight: float = 0.5  # weight of the forecast loss next to the trade loss
+    forecast_calibrate: bool = True  # shrink forecasts toward the train climatology (lambda fitted on validation)
+    forecast_kind: Literal["bins", "reach"] = "bins"  # "reach": log-normal reach of the high / low (touch curve)
     importance: bool = False  # out-of-sample permutation importance of the map layers (needs enabled)
 
 

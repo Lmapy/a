@@ -18,6 +18,7 @@ from ..features.market_map import bin_offsets_atr
 from ..strategy.signals import cost_r, expected_value
 from ..types import CLASS_SL, CLASS_TP, MarketPanel
 from .dataset import WindowDataset
+from .forecast import forecast_probs, has_forecast
 from .train import apply_normaliser, module_from_trained
 
 
@@ -72,11 +73,14 @@ def explain_at(cfg: Config, predictor, panel: MarketPanel, fine: Optional[Market
         net.keep_attn = True
         mp = b["map"].clone().requires_grad_(True) if use_map else None
         out = net(b["x"], b["asset_mask"], mp)
-        if "touch_logits" in out:
-            tp = out["touch_logits"][0, a].detach().sigmoid().numpy() / k
-            op = out["occ_logits"][0, a].detach().softmax(-1).numpy() / k
+        if has_forecast(out):  # validation-calibrated forecast (same function as the predictor)
+            tp_, op_ = forecast_probs(out, bin_offsets_atr(predictor.map_cfg), tm.lambda_touch, tm.lambda_occ,
+                                      tm.clim_touch, tm.clim_occ)
+            tp = tp_[0, a].detach().numpy() / k
             fc_touch = tp if fc_touch is None else fc_touch + tp
-            fc_occ = op if fc_occ is None else fc_occ + op
+            if op_ is not None:
+                op = op_[0, a].detach().numpy() / k
+                fc_occ = op if fc_occ is None else fc_occ + op
         pls = (out["long_logits"][0, a] / tm.temp_long).softmax(-1)
         pss = (out["short_logits"][0, a] / tm.temp_short).softmax(-1)
         if use_map:
@@ -112,7 +116,7 @@ def _mean_attr(predictor, name: str) -> Optional[np.ndarray]:
 
 
 def _forecast_block(cfg: Config, predictor, p: MarketPanel, fine: Optional[MarketPanel], t: int, a: int,
-                    touch: np.ndarray, occ: np.ndarray) -> dict:
+                    touch: np.ndarray, occ: Optional[np.ndarray]) -> dict:
     """Predicted touch / occupancy, stored climatology and (when the future exists) the realized outcome."""
     from ..features.future_map import build_future_targets
 
@@ -120,7 +124,8 @@ def _forecast_block(cfg: Config, predictor, p: MarketPanel, fine: Optional[Marke
     mcfg = predictor.map_cfg
     off = bin_offsets_atr(mcfg)
     blk = {"horizon": H, "touch": touch, "occ": occ, "offsets": off,
-           "clim_touch": _mean_attr(predictor, "clim_touch"), "clim_occ": _mean_attr(predictor, "clim_occ"),
+           "clim_touch": _mean_attr(predictor, "clim_touch"),
+           "clim_occ": None if occ is None else _mean_attr(predictor, "clim_occ"),
            "reach_prob": {}, "realized": None}
     for kk in (1, 2, 3):
         blk["reach_prob"][kk] = (float(touch[int(np.argmin(np.abs(off - kk)))]),
@@ -163,14 +168,20 @@ def _plot_forecast(ax, fc: dict) -> None:
     off = fc["offsets"]
     w = float(off[1] - off[0]) if len(off) > 1 else 1.0
     ax.set_title(f"Where price can go in the next {fc['horizon']} bars")
+    has_occ = fc.get("occ") is not None  # the reach kind has no occupancy bars
     ax2 = ax.twinx()
-    ax2.bar(off, fc["occ"][1:-1], width=w * 0.9, color="tab:blue", alpha=0.25, label="predicted time-at-price")
     r = fc.get("realized")
+    if has_occ:
+        ax2.bar(off, fc["occ"][1:-1], width=w * 0.9, color="tab:blue", alpha=0.25, label="predicted time-at-price")
     if r is not None:
         ax.axvspan(-r["reach_dn"], r["reach_up"], color="tab:green", alpha=0.12, label="realized range")
-        ax2.step(off, r["occ"][1:-1], where="mid", color="black", lw=0.8, label="realized time-at-price")
-    ax2.set_ylabel("share of time")
-    ax2.set_ylim(0, max(float(fc["occ"].max()), float(r["occ"].max()) if r is not None else 0.0, 1e-3) * 1.3)
+        if has_occ:
+            ax2.step(off, r["occ"][1:-1], where="mid", color="black", lw=0.8, label="realized time-at-price")
+    if has_occ:
+        ax2.set_ylabel("share of time")
+        ax2.set_ylim(0, max(float(fc["occ"].max()), float(r["occ"].max()) if r is not None else 0.0, 1e-3) * 1.3)
+    else:
+        ax2.set_yticks([])
     ax.plot(off, fc["touch"], color="tab:red", lw=2, label="P(touch) predicted")
     if fc.get("clim_touch") is not None:
         ax.plot(off, fc["clim_touch"], color="tab:red", lw=1.2, ls="--", label="P(touch) climatology")
@@ -183,8 +194,9 @@ def _plot_forecast(ax, fc: dict) -> None:
     h1, l1 = ax.get_legend_handles_labels()
     h2, l2 = ax2.get_legend_handles_labels()
     ax.legend(h1 + h2, l1 + l2, loc="upper right", fontsize=8)
-    ax.text(0.01, 0.03, f"occupancy outside the grid: below {fc['occ'][0]:.2f}  above {fc['occ'][-1]:.2f}",
-            transform=ax.transAxes, fontsize=8)
+    if has_occ:
+        ax.text(0.01, 0.03, f"occupancy outside the grid: below {fc['occ'][0]:.2f}  above {fc['occ'][-1]:.2f}",
+                transform=ax.transAxes, fontsize=8)
 
 
 def plot_explanation(res: dict, out_path: Path) -> Path:
