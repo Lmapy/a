@@ -100,7 +100,7 @@ class RuleTracker:
 
     def target_equity(self) -> Optional[float]:
         t = self.phase.profit_target_pct
-        return None if t is None else self.initial * (1.0 + t / 100.0)
+        return None if t is None else self.initial + self.initial * t / 100.0
 
     # ------------------------------------------------------------------ update
     def update(self, ts, balance: float, equity: float, equity_low: Optional[float] = None,
