@@ -5,8 +5,8 @@ __pycache__/
 .venv/
 venv/
 .env
-data/
-artifacts/
-state/
-logs/
+/data/
+/artifacts/
+/state/
+/logs/
 *.log
