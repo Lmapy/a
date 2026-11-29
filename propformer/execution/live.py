@@ -51,8 +51,10 @@ class LiveTrader:
                  notifier: Notifier, store: StateStore, trade_log: TradeLog,
                  clock: Callable[[], pd.Timestamp] = utc_now, signals_only: bool = False,
                  initial_balance: Optional[float] = None, mode: str = "live",
-                 sleep: Callable[[float], None] = time.sleep) -> None:
+                 sleep: Callable[[float], None] = time.sleep,
+                 fine_feed: Optional[Callable[[], MarketPanel]] = None) -> None:
         self.cfg, self.broker, self.predictor, self.feed = cfg, broker, predictor, feed
+        self.fine_feed = fine_feed
         self.notifier, self.store, self.trade_log, self.clock = notifier, store, trade_log, clock
         self.signals_only, self.mode, self._sleep = signals_only, mode, sleep
         self.xc = cfg.execution
@@ -333,7 +335,15 @@ class LiveTrader:
             if math.isfinite(c) and math.isfinite(a) and a > 0 and c > 0:
                 bars[s] = SymbolBar(float(c), float(a))
                 self.last_atr[s] = float(a)
-        preds = self.predictor.predict_last(panel)
+        if getattr(self.predictor, "uses_map", False) and self.fine_feed is not None:
+            try:
+                fine = self.fine_feed()
+            except Exception as e:  # noqa: BLE001
+                log.warning("fine feed failed (%s: %s); map falls back to main bars", type(e).__name__, str(e)[:150])
+                fine = None
+            preds = self.predictor.predict_last(panel, fine)
+        else:
+            preds = self.predictor.predict_last(panel)
         self._guard_tick(now)  # fresh balance / reconciliation / rules right before deciding
         if self.stopped:
             return

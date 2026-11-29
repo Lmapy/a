@@ -121,12 +121,14 @@ def cmd_download(args, cfg: Config) -> int:
 
 def cmd_train(args, cfg: Config) -> int:
     from .data.store import load_panel
-    from .model.train import prepare_arrays, run_walk_forward, train_final
+    from .model.train import prepare_all, run_walk_forward, train_final
 
     t0 = time.time()
     panel = load_panel(cfg)
     print(f"panel: {panel.T} bars x {panel.A} symbols ({panel.index[0]:%Y-%m-%d} .. {panel.index[-1]:%Y-%m-%d})")
-    arrays = prepare_arrays(cfg, panel)
+    arrays = prepare_all(cfg, panel)
+    if len(arrays) == 5:
+        print(f"market map: {arrays[4].shape[2]} bins x {arrays[4].shape[3]} channels per asset")
     if not args.final_only:
         print("walk-forward training (out-of-sample predictions) ...")
         run_walk_forward(cfg, panel, arrays)
@@ -136,6 +138,27 @@ def cmd_train(args, cfg: Config) -> int:
         out = train_final(cfg, panel, arrays)
         print(f"  wrote {out}")
     print(f"training finished in {time.time() - t0:.0f}s")
+    return 0
+
+
+def cmd_explain_map(args, cfg: Config) -> int:
+    from .data.store import load_fine_panel, load_panel
+    from .model.explain import explain_map
+    from .model.predictor import Predictor
+
+    model_dir = cfg.artifacts_path("model")
+    if not (model_dir / "meta.json").exists():
+        raise CliError(f"no trained model in {model_dir} - run `propformer train` first")
+    pred = Predictor.load(model_dir)
+    if not pred.uses_map:
+        raise CliError("this model does not read the market map (train with --set market_map.enabled=true)")
+    fine = load_fine_panel(cfg)
+    if fine is None:
+        print("WARNING: no fine-timeframe data; the map falls back to main-timeframe bars", file=sys.stderr)
+    try:
+        explain_map(cfg, pred, load_panel(cfg), fine, args.symbol, args.time, args.out)
+    except ValueError as e:
+        raise CliError(str(e)) from e
     return 0
 
 
@@ -196,8 +219,19 @@ def _build_trader(cfg: Config, mode: str, signals_only: bool = False):
     def feed():
         return fetch_recent_panel(data_ex, predictor.symbols, cfg.data.timeframe, n_hist)
 
+    fine_feed = None
+    if predictor.uses_map:
+        from .utils import timeframe_to_seconds
+
+        mc = predictor.map_cfg
+        n_fine = int(7 * 86400 / timeframe_to_seconds(mc.fine_timeframe)) + 48
+
+        def fine_feed():
+            return fetch_recent_panel(data_ex, predictor.symbols, mc.fine_timeframe, n_fine)
+
     trader = LiveTrader(cfg, broker, predictor, feed, Notifier(xc, background=True), StateStore(state_p),
-                        TradeLog(trades_p), signals_only=signals_only, initial_balance=initial, mode=mode)
+                        TradeLog(trades_p), signals_only=signals_only, initial_balance=initial, mode=mode,
+                        fine_feed=fine_feed)
     return trader
 
 
@@ -397,7 +431,7 @@ DEMO_OVERRIDES = {
 def cmd_demo(args, cfg: Config) -> int:
     """Synthetic end-to-end run (data -> walk-forward -> final model -> backtest -> challenge)."""
     from .data.store import load_panel
-    from .model.train import prepare_arrays, run_walk_forward, train_final
+    from .model.train import prepare_all, run_walk_forward, train_final
 
     root = Path(args.dir) if args.dir else Path(tempfile.mkdtemp(prefix="propformer_demo_"))
     root.mkdir(parents=True, exist_ok=True)
@@ -476,6 +510,11 @@ def build_parser() -> argparse.ArgumentParser:
     g.add_argument("--wf-only", action="store_true", help="only the walk-forward (OOS predictions)")
     g.add_argument("--final-only", action="store_true", help="only the final model")
     c.set_defaults(fn=cmd_train)
+    c = sub.add_parser("explain-map", help="what the model reads off the market map at one bar (PNG + ranking)")
+    c.add_argument("--symbol", required=True)
+    c.add_argument("--time", default=None, help="ISO timestamp of the bar (default: last)")
+    c.add_argument("--out", default="artifacts/explain")
+    c.set_defaults(fn=cmd_explain_map)
     sub.add_parser("backtest", help="continuous out-of-sample backtest").set_defaults(fn=cmd_backtest)
     sub.add_parser("challenge", help="rolling challenge simulation + Monte-Carlo risk sweep"
                    ).set_defaults(fn=cmd_challenge)
