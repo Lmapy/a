@@ -117,6 +117,26 @@ Run these on your own machine (a GPU helps). Judge each one with the same walk-f
 5. **A firm with no time limit, or lower targets.** With a small positive edge, the main enemy is time, not drawdown. The simulator shows this directly: every failure here was the time cap.
 6. **Paper-trade** (`propformer paper`) for several weeks and compare live fills to the backtest before risking a fee.
 
+## 7. Market-structure input features (A/B test)
+
+Thirteen swing / break-of-structure inputs were added to the 4h model and compared with the shipped model on the development period, two seeds each. They are enabled with `features.structure: true`:
+
+- distance to the last swing high and low
+- a fading break-of-structure signal
+- distance from the broken level
+- swing trend
+- strength of the break
+- the EMA 50/200 trend
+
+| Development 2022-01 → 2026-05 | Seed 42 | Seed 43 | Mean |
+|---|---|---|---:|
+| Shipped model | +0.026 R/trade, PF 1.03, 623 trades | +0.095 R, PF 1.15, 585 trades | **+0.06 R** |
+| + structure features | +0.043 R, PF 1.06, 530 trades | −0.045 R, PF 0.92, 462 trades | **0.00 R** |
+
+The structure inputs did not help. They came out slightly worse on average, and the gap is within seed noise. `features.structure` therefore stays off, and the holdout was not spent on them.
+
+The seed-to-seed spread is large: 0.07 R per trade for the same model. A single training run is noisy, so average several seeds before trusting any comparison.
+
 ## Reproduce
 
 ```bash
