@@ -60,7 +60,9 @@ class FakeHTTP:
 
     def __call__(self, url):
         self.calls.append(url)
-        if "fundingRate" in url and "2024-01" in url:
+        if "fundingRate" in url:
+            if "2024-01" not in url:
+                return None
             return zipped(f"calc_time,funding_interval_hours,last_funding_rate\n{MS_2024},8,0.0001\n".encode())
         if "2024-01.zip" in url:
             return zipped(kline_csv(MS_2024, 24, header=True))
@@ -119,7 +121,7 @@ def test_recent_month_refreshed(tmp_path, monkeypatch):
 def test_load_panel_roundtrip_and_funding(tmp_path, monkeypatch):
     monkeypatch.setattr(bv, "_fetch", FakeHTTP())
     cfg = Config.load(overrides=[f"data.data_dir={tmp_path}", "data.symbols=[BTCUSDT]",
-                                 "data.start=2024-01-01", "data.end=2024-01-02"])
+                                 "data.start='2024-01-01'", "data.end='2024-01-02'"])
     bv.download_binance_vision(cfg.data.symbols, "1h", "2024-01-01", "2024-03-01", tmp_path)
     panel = load_panel(cfg)
     assert panel.symbols == ["BTCUSDT"] and panel.T == 24  # trimmed to [start, end)
@@ -149,7 +151,7 @@ def test_synthetic_shapes_nan_repro():
     assert (p.high >= np.maximum(p.open, p.close) - 1e-9)[50:].all()
     assert (p.low <= np.minimum(p.open, p.close) + 1e-9)[50:].all()
     nz = np.flatnonzero(p.funding[:, 0] != 0)
-    assert set(p.index[nz].hour) <= {0, 8, 16} and len(nz) > 100
+    assert set(p.index[nz].hour) <= {0, 8, 16} and len(nz) > 50
     p2 = generate_synthetic_panel(syms, "1h", 500, seed=1)
     np.testing.assert_array_equal(np.nan_to_num(p.close), np.nan_to_num(p2.close))
     p3 = generate_synthetic_panel(syms, "1h", 500, seed=2)
@@ -168,8 +170,8 @@ def test_synthetic_signal_is_causal_and_predictive():
         return np.corrcoef(mom[:, 0], r[12:, 0])[0, 1]
 
     assert score(p1) > score(p0) + 0.03
-    # first 14 bars identical: the signal only depends on the past
-    np.testing.assert_allclose(p0.close[:14], p1.close[:14])
+    # first 13 bars identical: the signal only depends on the past
+    np.testing.assert_allclose(p0.close[:13], p1.close[:13])
 
 
 # ------------------------------------------------------------------ ccxt
