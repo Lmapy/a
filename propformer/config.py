@@ -89,6 +89,27 @@ class ModelConfig(_Base):
     ff_mult: int = 2
     dropout: float = 0.15
     use_asset_embedding: bool = True
+    map_layers: int = 1  # transformer layers in the market-map reader (used when market_map.enabled)
+
+
+class MapConfig(_Base):
+    """The market map: a price-axis picture of volume profiles and structure levels.
+
+    At every decision bar each asset gets ``bins`` price slots spanning
+    close +/- ``span_atr`` x ATR (ATR = labels.atr_period on the main timeframe).
+    Layers per slot: rolling volume profiles for each window, time-at-price over
+    ``tpo_window``, and swing-structure levels (unbroken highs/lows, flipped levels).
+    """
+
+    enabled: bool = False
+    fine_timeframe: str = "30m"  # candles used to build the intraday profiles
+    bins: int = 48
+    span_atr: float = 6.0
+    windows: list[str] = Field(default_factory=lambda: ["4h", "1d", "7d", "30d"])
+    tpo_window: Optional[str] = "7d"  # time-at-price layer; None disables it
+    structure_ks: list[int] = Field(default_factory=lambda: [5, 10])  # swing strengths (main bars)
+    level_decay_bars: int = 60  # structure-level weight decays as exp(-age / this)
+    max_levels: int = 20  # most recent levels kept per type
 
 
 class TrainConfig(_Base):
@@ -278,6 +299,7 @@ class Config(_Base):
     features: FeatureConfig = Field(default_factory=FeatureConfig)
     labels: LabelConfig = Field(default_factory=LabelConfig)
     model: ModelConfig = Field(default_factory=ModelConfig)
+    market_map: MapConfig = Field(default_factory=MapConfig)
     train: TrainConfig = Field(default_factory=TrainConfig)
     costs: CostConfig = Field(default_factory=CostConfig)
     strategy: StrategyConfig = Field(default_factory=StrategyConfig)
