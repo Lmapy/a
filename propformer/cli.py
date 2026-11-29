@@ -491,6 +491,20 @@ def cmd_research_vp(args, cfg: Config) -> int:
     return 0
 
 
+def cmd_research_map(args, cfg: Config) -> int:
+    from .research.map_study import HOLDOUT_START, run_map_study
+    import pandas as pd
+    if not args.allow_holdout and (cfg.data.end is None or pd.Timestamp(cfg.data.end) > pd.Timestamp(HOLDOUT_START)):
+        print(f"refusing to run: data.end={cfg.data.end} reaches the reserved holdout (>= {HOLDOUT_START}); "
+              "set data.end=2026-06-01 or pass --allow-holdout")
+        return 2
+    cfg = cfg.model_copy(deep=True)
+    cfg.market_map.enabled = True
+    cfg.market_map.forecast = True
+    run_map_study(cfg, args.split, args.out, allow_holdout=args.allow_holdout)
+    return 0
+
+
 # --------------------------------------------------------------------------- parser / main
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
@@ -552,6 +566,11 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--symbols", nargs="+", default=None)
     c.add_argument("--data-dir", default=None, help="cached data dir (default: config data.data_dir)")
     c.set_defaults(fn=cmd_research_vp)
+    c = sub.add_parser("research-map", help="research: what the market map says about where price goes")
+    c.add_argument("--split", default="2025-01-01", help="DEV < split <= VAL")
+    c.add_argument("--out", default="artifacts/research/map")
+    c.add_argument("--allow-holdout", action="store_true", help="allow data.end beyond 2026-06-01 (reserved holdout)")
+    c.set_defaults(fn=cmd_research_map)
     return p
 
 
