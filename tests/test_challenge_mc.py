@@ -134,3 +134,16 @@ def test_run_challenge_pipeline(data, tmp_path):
     d = run_challenge(cfg, panel, ps)
     assert d["oos_n_trades"] > 0 and (tmp_path / "rep" / "backtest" / "summary.json").exists()
     assert (tmp_path / "rep" / "challenge_summary.json").exists()
+
+
+def test_no_edge_never_recommends_more_than_base_risk(data, tmp_path):
+    """Random predictions on an unpredictable market: the MC optimum may drift to large
+    'bold play' risk, but the recommendation must stay at or below the configured base risk."""
+    panel, ps = data
+    cfg = cfg_small(mc_risk_grid=[0.25, 0.5, 1.0, 2.0, 3.0])
+    out = run_challenge(cfg, panel=panel, preds=ps, out_dir=tmp_path)
+    assert out["edge_too_weak_for_more_risk"] is True
+    assert out["recommended_risk_pct"] <= cfg.risk.base_risk_pct + 1e-12
+    assert "mc_best_risk_pct" in out
+    saved = json.loads((tmp_path / "challenge_summary.json").read_text(encoding="utf-8"))
+    assert saved["recommended_risk_pct"] == out["recommended_risk_pct"]

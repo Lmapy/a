@@ -7,7 +7,7 @@ from typing import Optional
 
 from ..config import Config, PhaseRules
 from ..types import MarketPanel, PredictionSet
-from ..utils import get_logger
+from ..utils import atomic_write_json, get_logger
 from .challenge import simulate_challenges
 from .engine import Backtester, BacktestResult
 from .montecarlo import daily_r_sequences, recommend_risk, simulate_risk_grid
@@ -81,8 +81,23 @@ def run_challenge(cfg: Config, panel: Optional[MarketPanel] = None, preds: Optio
     report = simulate_challenges(cfg, panel, preds)
     daily = daily_r_sequences(res, cfg.firm)
     table = simulate_risk_grid(daily, cfg)
-    rec = recommend_risk(table) if len(table) else None
+    mc_best = recommend_risk(table) if len(table) else None
+    # With no demonstrated edge, the Monte-Carlo optimum drifts to the largest risk tested:
+    # extra variance raises the odds of hitting the target by luck before the time cap
+    # ("bold play"). Never recommend more than the configured base risk in that case.
+    pf = float(eval_summary.get("profit_factor") or 0.0)
+    weak_edge = pf < cfg.execution.gate_min_profit_factor or float(eval_summary.get("avg_r") or 0.0) <= 0.0
+    rec = mc_best
+    if rec is not None and weak_edge and rec > cfg.risk.base_risk_pct:
+        log.warning("edge too weak (PF %.2f) to justify the MC optimum of %.2f%% risk; recommending %.2f%%",
+                    pf, rec, cfg.risk.base_risk_pct)
+        rec = cfg.risk.base_risk_pct
     write_challenge_report(report, table, eval_summary, out, model_trained_until=_trained_until(cfg, preds),
                            recommended_risk_pct=rec)
     report.to_json(out / "challenge_attempts.json")
-    return json.loads((out / "challenge_summary.json").read_text(encoding="utf-8"))
+    summary_path = out / "challenge_summary.json"
+    summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    summary["mc_best_risk_pct"] = mc_best
+    summary["edge_too_weak_for_more_risk"] = bool(weak_edge)
+    atomic_write_json(summary_path, summary)
+    return summary

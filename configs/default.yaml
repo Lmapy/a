@@ -27,11 +27,15 @@ model:
   lookback: 120                 # 20 days of 4h bars
   patch_len: 8
   patch_stride: 4
-  d_model: 96
+  d_model: 64                   # the size evaluated in docs/RESULTS.md (~0.15M params)
+  temporal_layers: 2
+  cross_layers: 1
+  dropout: 0.2
 
 train:
   device: auto                  # cuda / mps / cpu picked automatically
-  max_epochs: 30
+  max_epochs: 15
+  patience: 4
   wf_folds: 4
   embargo_bars: 12
   n_seeds: 3                    # ensemble of 3 models (averaged probabilities)
