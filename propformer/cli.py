@@ -446,6 +446,13 @@ def cmd_research_bos(args, cfg: Config) -> int:
     return 0
 
 
+def cmd_research_vp(args, cfg: Config) -> int:
+    from .research.vp_study import run_study
+    run_study(args.split, args.out, symbols=args.symbols,
+              data_dir=_find_data_dir(args.data_dir or cfg.data.data_dir))
+    return 0
+
+
 # --------------------------------------------------------------------------- parser / main
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
@@ -496,6 +503,12 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--symbols", nargs="+", default=None)
     c.add_argument("--data-dir", default=None, help="cached data dir (default: config data.data_dir)")
     c.set_defaults(fn=cmd_research_bos)
+    c = sub.add_parser("research-vp", help="research: fixed-range volume-profile strategy study")
+    c.add_argument("--split", default="2025-01-01", help="DEV < split <= VAL")
+    c.add_argument("--out", default="artifacts/research/vp")
+    c.add_argument("--symbols", nargs="+", default=None)
+    c.add_argument("--data-dir", default=None, help="cached data dir (default: config data.data_dir)")
+    c.set_defaults(fn=cmd_research_vp)
     return p
 
 
