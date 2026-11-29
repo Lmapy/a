@@ -2,7 +2,7 @@
 
 These numbers come from running PropFormer on real Binance USDⓈ-M perpetual futures history. Read them before trusting the system with money.
 
-**Bottom line:** the transformer has measurable, well-calibrated forecasting skill and beats both a linear baseline and a plain trend rule. After costs, though, the edge in the shipped 4h configuration is thin: about +0.03 R per trade, profit factor ≈ 1.03 over 4.4 years of out-of-sample data. That is not enough to pass a 10 % / 5 % two-step challenge reliably, and the go-live gate correctly refuses live trading on these results. The risk layer, on the other hand, did its job: **zero firm-rule breaches in every simulated challenge attempt, including attempts driven by a losing model.**
+**Bottom line:** the transformer has measurable, well-calibrated forecasting skill and beats both a linear baseline and a plain trend rule. Over 4.4 years of out-of-sample development data, the edge after costs in the shipped 4h configuration was thin: +0.03 R per trade, profit factor ≈ 1.03. On the unseen 6-month holdout it did clearly better: **+12.2 %, max drawdown 5.0 %, profit factor 1.31, and 13 of 13 resolvable phase-1 challenge attempts passed.** But 132 trades is not yet statistically conclusive (t ≈ 1.5). The risk layer did its job everywhere: **zero firm-rule breaches in every simulated challenge attempt, including attempts driven by a losing model.**
 
 ## Setup
 
@@ -19,7 +19,7 @@ These numbers come from running PropFormer on real Binance USDⓈ-M perpetual fu
 
 - **Walk-forward, purged and embargoed.** Expanding training window; the first year is training only. There are four test folds, and each covers about 13 months the model never saw. A gap of `horizon + embargo` bars separates each training segment from its validation/test data.
 - **Development period: 2022-01-21 → 2026-05-31.** Every choice (timeframe, threshold, exits, model size) was made on this period only.
-- **Holdout: 2026-06-01 → 2026-11-27.** This period was evaluated once, with a model trained only on data before 2026-06-01, using the shipped `configs/default.yaml`.
+- **Holdout: 2026-06-01 → 2026-11-27.** Evaluated with a model trained only on data before 2026-06-01. The first run exposed a deployment-training bug and placed no trades. After the fix, the holdout was run once more with the corrected procedure and nothing else changed. Both runs are reported in §4.
 - Results are reported for every configuration tried, including the ones that did not work.
 
 ## 1. Development period: portfolio backtests
@@ -70,13 +70,39 @@ What this shows:
 
 The 20-symbol ensemble was no better on its first two folds and was stopped to save compute. Whether more symbols help is still an open question, worth re-testing on a GPU. 2022 was a losing year for every configuration.
 
-## 4. Holdout: 2026-06-01 → 2026-11-27 (evaluated once)
+## 4. Holdout: 2026-06-01 → 2026-11-27 (unseen data; two runs, both reported)
 
-_Holdout evaluation in progress; results will be added here._
+The holdout was run twice. Both runs are reported here.
+
+**Run 1: 0 trades. This run exposed a bug in how the deployment model was trained.** The final model early-stopped on its most recent validation slice. That slice disagreed with the training regime, so all three ensemble members stopped at epoch 2, against 4–11 in the walk-forward folds. A nearly untrained model stays near base rates. Its largest predicted take-profit probability was 0.33, so no trade ever cleared the EV filter. The fix: the final model now trains for the walk-forward's median best epoch (`train.final_epochs`; 8 here), and the shipped default is the single model that was evaluated.
+
+**Run 2: corrected procedure.** A single model, 8 epochs, trained only on data before 2026-06-01. It then predicted the unseen months.
+
+| Metric | Holdout (181 days) | Development (4.4 years) |
+|---|---:|---:|
+| Trades | 132 (95 short / 37 long) | 623 |
+| Win rate | 43.2 % | 37.7 % |
+| Profit factor | 1.31 | 1.03 |
+| Avg R per trade | +0.184 (SE 0.127) | +0.026 (SE 0.056) |
+| Return | **+12.2 %** | +5.9 % |
+| Max drawdown | 5.0 % | 19.0 % |
+| Worst day | −2.2 % | −3.5 % |
+| Daily Sharpe (annualised) | 1.56 | 0.18 |
+
+Challenge simulation on the holdout: there were 26 attempts, one starting each week. 13 passed phase 1, in 33–105 days (median ≈ 68). The other 13 started too late for the data to cover them (censored). No phase 2 could finish inside the 6-month window, so the overall pass rate is undefined. **No attempt failed and no rule was breached.**
+
+How to read this:
+
+- **Good news:** on data the model never saw, it made money with a small drawdown, and every phase-1 attempt the data could resolve passed.
+- **Sample size:** the evidence is still thin. 132 trades give t = 1.46, and the bootstrap puts P(true edge ≤ 0) at about 6 %. That is encouraging, not proof.
+- **Market regime:** the holdout's edge is about 7× the development average and was earned mostly on shorts (95 of 132 trades). A favourable regime is a real possibility. Pooled over all 5 years of out-of-sample trades, the average is about +0.05 R per trade.
+- **Overlap:** the weekly challenge starts share one market path, so 13/13 is not 13 independent passes.
+
+Go-live gate on these results: profit factor 1.31 ≥ 1.10 ✓, 132 trades ≥ 100 ✓, challenge pass rate undefined ✗ (censored). The gate refuses, and it should, until a longer forward record exists.
 
 ## 5. What this means for your accounts
 
-- **Do not go live with this model as-is.** The gate needs profit factor ≥ 1.10 and a challenge pass rate ≥ 40 % on your own out-of-sample report. This model reached 1.03 and 4.7 %. `propformer live` will refuse, and that is the intended behaviour.
+- **Paper-trade before going live.** The holdout looks promising, but the long-run evidence says the edge is small. Run `propformer paper` (or `--signals-only`) for at least a few months and confirm it with forward results. `propformer live` refuses until your own report shows profit factor ≥ 1.10, ≥ 100 trades and a challenge pass rate ≥ 40 % (an undefined rate counts as a fail). Re-run `train` and `challenge` as new data arrives.
 - **The risk layer is the part you can rely on today.** Across hundreds of simulated attempts it never let a daily or max-loss rule break. That matters even more on a funded account, where survival is the whole game.
 - **Do not raise risk to "speed up" a pass.** With a thin edge, the Monte-Carlo sweep's raw optimum drifts to the largest risk tested. That is gambling for variance, not edge. The pipeline now caps its recommendation at your base risk when profit factor is below the gate (`edge_too_weak_for_more_risk` in `challenge_summary.json`).
 
@@ -98,3 +124,5 @@ propformer download
 propformer --set data.end=2026-06-01 --set train.n_seeds=1 train --wf-only   # development-period walk-forward (single model, as evaluated)
 propformer --set data.end=2026-06-01 challenge         # portfolio backtest + challenges + Monte Carlo
 ```
+
+Holdout: run `train --final-only` with `--set data.end=2026-06-01 --set train.final_epochs=8`. Then load the model with `Predictor.load`, call `predict_panel` on the full panel, mask predictions before 2026-06-01, and pass them to `backtest.pipeline.run_backtest` / `run_challenge`.
