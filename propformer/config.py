@@ -54,6 +54,12 @@ class FeatureConfig(_Base):
     regime_window: int = 720  # bars for the vol-regime z-score
     ema_span: int = 48
     clip: float = 5.0
+    # Market-structure inputs (swing points / break of structure, see docs/BOS_RETEST.md).
+    # Off by default: enable only if the walk-forward shows they help.
+    structure: bool = False
+    structure_ks: list[int] = Field(default_factory=lambda: [10, 20])  # pivot strengths in bars
+    trend_ema_fast: int = 50
+    trend_ema_slow: int = 200
 
 
 class LabelConfig(_Base):
