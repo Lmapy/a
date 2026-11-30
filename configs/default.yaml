@@ -1,0 +1,67 @@
+# PropFormer main config. Every field and its default lives in propformer/config.py
+# (`propformer init-config` writes a fully expanded copy). Override any value on the
+# command line:  propformer --set risk.base_risk_pct=0.4 --set train.max_epochs=10 train
+firm_preset: firms/two_step_10_5.yaml   # <-- point this at YOUR firm's rules
+
+data:
+  source: binance_vision        # free bulk history, no API key needed
+  symbols: [BTCUSDT, ETHUSDT, SOLUSDT, XRPUSDT, BNBUSDT, DOGEUSDT, ADAUSDT, AVAXUSDT, LINKUSDT, LTCUSDT]
+  timeframe: 4h                 # 4h beat 1h out of sample: wider stops => fees cost ~0.06R/trade, not ~0.13R
+  start: "2021-01-01"
+  end: null                     # null = up to the latest available data
+
+features:                       # window lengths are in BARS (4h bars: 42 = 7 days)
+  vol_window: 42
+  long_window: 180
+  regime_window: 360
+  ema_span: 30
+
+labels:                         # the trade structure the model learns AND the bot executes
+  atr_period: 30                # 5 days of 4h bars
+  sl_atr_mult: 1.5              # stop = 1.5 x ATR
+  tp_atr_mult: 3.0              # take profit = 3 x ATR (2R)
+  horizon_bars: 30              # time exit after 30 bars (5 days)
+
+model:
+  kind: transformer             # or "linear" for the honest baseline
+  lookback: 120                 # 20 days of 4h bars
+  patch_len: 8
+  patch_stride: 4
+  d_model: 64                   # the size evaluated in docs/RESULTS.md (~0.15M params)
+  temporal_layers: 2
+  cross_layers: 1
+  dropout: 0.2
+
+train:
+  device: auto                  # cuda / mps / cpu picked automatically
+  max_epochs: 15
+  patience: 4
+  wf_folds: 4
+  embargo_bars: 12
+  n_seeds: 1                    # as evaluated. Ensembles average probabilities (less extreme), so if you
+                                # raise this, re-run the walk-forward with the same value before trusting thresholds
+  final_epochs: null            # deployment model trains for the walk-forward's median best epoch
+
+strategy:
+  min_ev_r: 0.10                # only trade when expected value >= 0.10 R after costs
+  min_p_tp: 0.35
+  exit_on_flip: false           # trades run to stop / target / time, exactly like the training labels
+
+risk:
+  mode: challenge               # challenge | funded
+  phase_index: 0                # 0 = phase 1, 1 = phase 2
+  base_risk_pct: 0.5            # % of the initial balance risked per trade
+  max_open_risk_pct: 2.0
+  daily_loss_buffer: 0.6        # use at most 60% of the firm's daily loss allowance
+  max_loss_buffer: 0.75         # use at most 75% of the firm's max loss allowance
+  soft_daily_stop_pct: 2.0      # stop for the day after -2%
+
+costs:                          # set to your account's real fees
+  taker_fee: 0.00055
+  maker_fee: 0.0002
+  slippage: 0.0002
+
+execution:
+  exchange: bybit               # ccxt id of the exchange your prop account runs on
+  testnet: false
+  account_name: default
