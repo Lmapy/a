@@ -49,6 +49,9 @@ class Predictor:
                 clip=meta["feature_cfg"]["clip"], model_cfg=meta["model_cfg"],
                 map_channels=int(meta.get("map_channels", 0) or 0), map_bins=int(meta.get("map_bins", 0) or 0),
                 forecast=bool(meta.get("forecast", False)), forecast_bins=int(meta.get("forecast_bins", 0) or 0),
+                forecast_kind=str(meta.get("forecast_kind", "bins")),  # old models: bins head, uncalibrated
+                lambda_touch=float(m.get("lambda_touch", meta.get("forecast_lambda_touch", 1.0))),
+                lambda_occ=float(m.get("lambda_occ", meta.get("forecast_lambda_occ", 1.0))),
                 clim_touch=None if "forecast_clim_touch" not in meta else np.asarray(meta["forecast_clim_touch"], np.float32),
                 clim_occ=None if "forecast_clim_occ" not in meta else np.asarray(meta["forecast_clim_occ"], np.float32)))
         return cls(members, meta["symbols"], meta["timeframe"], FeatureConfig(**fcfg),
@@ -134,12 +137,14 @@ class Predictor:
             maps, avail = self._maps(p, fine, t, avail)
         fc: Optional[dict] = {} if self.uses_forecast else None
         pl, ps, rl, rs = predict_arrays(self.members, X, avail, t, self.lookback, self.device, 1, maps,
-                                        forecast_out=fc)
+                                        forecast_out=fc, map_cfg=self.map_cfg)
         res = {}
         for a, s in enumerate(p.symbols):
             if np.isfinite(pl[0, a]).all() and np.isfinite(ps[0, a]).all():
                 res[s] = SymbolPrediction(pl[0, a].astype(np.float64), ps[0, a].astype(np.float64),
                                           float(np.nan_to_num(rl[0, a])), float(np.nan_to_num(rs[0, a])))
                 if fc and "touch" in fc:  # forecast head: P(touch) per bin (bins,), occupancy (bins + 2,)
-                    res[s].touch, res[s].occ = fc["touch"][0, a].astype(np.float64), fc["occ"][0, a].astype(np.float64)
+                    res[s].touch = fc["touch"][0, a].astype(np.float64)
+                    if "occ" in fc:  # not for the reach kind
+                        res[s].occ = fc["occ"][0, a].astype(np.float64)
         return res

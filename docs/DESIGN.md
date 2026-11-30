@@ -259,7 +259,23 @@ model forecasts what price does over the next `H = labels.horizon_bars` main bar
   skill (`occ_skill`), and for k = 1, 2, 3 ATR the AUC (`auc_up{k}`, `auc_dn{k}`) and `dir_corr{k}` of
   (p_up - p_dn) vs (touched_up - touched_dn). With `market_map.importance` each map layer (and "ALL") is shuffled
   across the test samples of every asset (fixed seed) and the increase of the trade loss, touch Brier and occupancy
-  CE is stored per fold under `"importance"`. All on temperature-free logits.
+  CE is stored per fold under `"importance"`.
+* **Calibration** (`market_map.forecast_calibrate`, default on): out of sample the raw head was worse than the
+  climatology (over-confident). After early stopping, `train_one` collects the VALIDATION split forecasts and fits
+  `lambda_touch` in {0, 0.05, .., 1} minimising the masked Brier of `lam * p_model + (1 - lam) * clim_touch`, and
+  (bins kind) `lambda_occ` minimising the occupancy CE of `lam * softmax(occ) + (1 - lam) * clim_occ`
+  (`model/forecast.py`). One shared function (`forecast_probs`) returns the calibrated forecast for metrics,
+  importance, `Predictor` and explain-map. `wf_report` reports the calibrated numbers under the usual names, the
+  uncalibrated ones as `touch_bss_raw`, `touch_bss_near_raw`, `occ_skill_raw`, plus `lambda_touch` / `lambda_occ`.
+  Saved in `meta.json` as `forecast_lambda_touch/occ` (and per member); old models load with lambda = 1.
+* **Reach kind** (`market_map.forecast_kind = "reach"`, default `"bins"`): few degrees of freedom, monotone by
+  construction. `Linear(2d -> d) -> GELU -> Dropout -> Linear(d -> 4)` on the same `z` gives `reach_mu`,
+  `reach_logsig` (log sigma clamped to [log 0.05, log 3]) for [up, dn] of `y = log(max(reach, 0) + 0.1)`; loss =
+  masked Gaussian NLL (mean over sides) x `forecast_weight`, no occupancy loss. P(touch) at bin centre k > 0 is
+  `1 - Phi((log(k + 0.1) - mu_up) / sigma_up)` (dn side for k < 0, |k|), so it never increases with |k|. The map
+  reaches the head only through `z`. Same metrics / lambda_touch calibration / importance / predictor; no
+  occupancy outputs (`occ_*` metrics omitted, `SymbolPrediction.occ` None, explain shows the touch curve only).
+  `forecast_kind` is saved in `meta.json` (old models load as `"bins"`).
 * **Inference**: `Predictor.uses_forecast`; `predict_last` fills `SymbolPrediction.touch` (bins,) and `.occ`
   (bins+2,). `explain-map` adds the panel "Where price can go in the next H bars" (predicted vs climatological touch,
   predicted occupancy, and the realized range/occupancy when t is at least H bars before the end of the data).
