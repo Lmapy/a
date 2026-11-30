@@ -341,3 +341,14 @@ def test_defaults_off_leave_outputs_unchanged(tmp_path):
     a2 = prepare_all(cfg2)
     meta2 = json.loads((train_final(cfg2, a2[0], a2) / "meta.json").read_text())
     assert not ({"forecast", "forecast_weight", "importance"} & set(meta2["market_map"]))
+
+
+def test_top_zones_labels_empty_bins():
+    import numpy as np
+    from propformer.model.explain import top_zones
+    M = np.zeros((4, 2)); M[1, 0] = 2.0; M[2, 1] = 1.0  # bins 0 and 3 are empty
+    res = {"map": M, "attn": np.array([0.4, 0.3, 0.2, 0.1]), "offsets_atr": np.array([-1.5, -0.5, 0.5, 1.5]),
+           "close": 100.0, "atr": 2.0, "channels": ["vp_4h", "vp_7d"]}
+    z = top_zones(res, n=4)
+    assert [q["channel"] for q in z] == ["(empty: no layer here)", "vp_4h", "vp_7d", "(empty: no layer here)"]
+    assert z[0]["price"] == 97.0

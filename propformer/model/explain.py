@@ -90,8 +90,8 @@ def explain_at(cfg: Config, predictor, panel: MarketPanel, fine: Optional[Market
             attn += net.last_map_attn[0, a].numpy() / k
         pl += pls.detach().numpy() / k
         ps += pss.detach().numpy() / k
-        rl += float(out["long_r"][0, a]) / k
-        rs += float(out["short_r"][0, a]) / k
+        rl += float(out["long_r"][0, a].detach()) / k
+        rs += float(out["short_r"][0, a].detach()) / k
 
     lb = cfg.labels
     atr = float(compute_atr(p, lb.atr_period)[t, a])
@@ -144,6 +144,9 @@ def _forecast_block(cfg: Config, predictor, p: MarketPanel, fine: Optional[Marke
     return blk
 
 
+EMPTY_ZONE_FRAC = 0.05  # a zone whose strongest layer is below 5 % of that layer's peak counts as empty
+
+
 def top_zones(res: dict, n: int = 5) -> list[dict]:
     """Most attended price zones: price, ATR distance and the dominant channel there."""
     if res.get("map") is None:
@@ -152,10 +155,12 @@ def top_zones(res: dict, n: int = 5) -> list[dict]:
     scale = np.maximum(np.abs(M).max(axis=0), 1e-9)  # per-channel scale so channels are comparable
     zones = []
     for i in np.argsort(-attn)[:n]:
-        ch = int(np.argmax(np.abs(M[i]) / scale))
+        rel = np.abs(M[i]) / scale
+        ch = int(np.argmax(rel))
+        name = res["channels"][ch] if rel[ch] >= EMPTY_ZONE_FRAC else "(empty: no layer here)"
         off = float(res["offsets_atr"][i])
         zones.append({"bin": int(i), "attn": float(attn[i]), "atr_dist": off,
-                      "price": res["close"] + off * res["atr"], "channel": res["channels"][ch]})
+                      "price": res["close"] + off * res["atr"], "channel": name})
     return zones
 
 

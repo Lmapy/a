@@ -137,6 +137,31 @@ The structure inputs did not help. They came out slightly worse on average, and 
 
 The seed-to-seed spread is large: 0.07 R per trade for the same model. A single training run is noisy, so average several seeds before trusting any comparison.
 
+## 8. Market map: volume profiles and market structure
+
+The model was given a map of price around each bar:
+- the 4-hour, daily, weekly and monthly volume profiles;
+- the weekly time-at-price;
+- swing levels.
+
+It was tested in two ways: reading the map as an input, and forecasting where price will go on that map.
+
+| Development 2022-01 → 2026-05, mean of 3 seeds | Avg R per trade | PF |
+|---|---:|---:|
+| Shipped model (no map) | +0.059 | 1.09 |
+| Map as input | +0.043 | 1.07 |
+| Forecast head only | +0.064 | 1.10 |
+| Map + forecast head | +0.030 | 1.05 |
+
+None of them passed the adoption rule, which was set before the runs: beat the shipped model on every seed, or by +0.03 R per trade on average. The map therefore stays off by default, and the holdout was not spent.
+
+A separate study without the model found:
+- no walls;
+- no magnets;
+- no direction.
+
+The "hallway vs room" effect is real, but volatility explains it. Full write-up: [MARKET_MAP.md](MARKET_MAP.md).
+
 ## Reproduce
 
 ```bash

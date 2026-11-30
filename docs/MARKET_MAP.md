@@ -27,7 +27,9 @@ Three questions were tested, all on data from before 2026-06-01. The June–Nove
 - **No direction.** No map situation (value-area position, node, pocket, nearby level) produced a positive result after costs for longs or shorts in both periods.
 - **The transformer agrees.**
   - As an input, the map gave no gain over three seeds, either in trading or in prediction accuracy.
-  - When the model must forecast where price will go, it leans on the weekly and monthly profiles and largely ignores the swing levels. Its forecast is no better than historical averages.
+  - When the model must also forecast where price will go, none of the versions traded better than the model without the map.
+  - Its raw forecast was over-confident and worse than historical averages. After calibration it is about 1 % better than the averages. A simple volatility model does about as well, and the forecast says nothing about direction.
+  - It leans on the weekly and monthly profiles and the weekly time-at-price layer, and largely ignores the swing levels.
 - **How to use it:** treat the map as a picture of context, not a signal. The map stays **off** by default. You can still draw it for any coin with `propformer explain-map`.
 
 ## 1. What each layer does to price (no model)
@@ -89,7 +91,7 @@ How far price travels over 5 days is barely predictable once it is measured in A
 | 44 | 941 / 1.09 / +0.055 | 650 / 1.08 / +0.055 |
 | **Mean** | **PF 1.09, +0.059 R** | **PF 1.07, +0.043 R** |
 
-Out-of-sample prediction loss was 0.8884 without the map and 0.8878 with it, which is identical. The holdout was not used.
+Out-of-sample prediction loss was 0.8887 without the map and 0.8881 with it, which is identical. The holdout was not used.
 
 ### 3b. The map as a forecast target ("where will price go?")
 
@@ -99,11 +101,66 @@ Out-of-sample prediction loss was 0.8884 without the map and 0.8878 with it, whi
 
 **Why.** This makes the model build its own floor plan of reachable and unreachable prices. Training it jointly with the trade predictor might also sharpen the trade predictor.
 
-**Calibration.** The forecast is pulled toward historical average odds by an amount fitted on validation data, so it cannot be over-confident.
+**Calibration.** The forecast is pulled toward historical average odds. This tames over-confident forecasts. The amount is fitted on validation data, never on test data.
 
 **Settings.** Turn it on with `market_map.forecast: true`. `market_map.forecast_kind: reach` selects a simpler variant that forecasts only how far price goes up and down.
 
-RESULTS_3B_PLACEHOLDER
+**Trading.** Development walk-forward 2022-01 to 2026-05, three seeds. Each cell shows trades / PF / average R per trade. Prediction loss is the trade predictor's error on unseen data; lower is better. "Forecast head only" learns to forecast the map without seeing the current map.
+
+| Seed | No map | Map as input | Forecast head only | Map + forecast head |
+|---|---|---|---|---|
+| 42 | 623 / 1.03 / +0.026 | 772 / 1.02 / +0.012 | 439 / 1.08 / +0.059 | 852 / 1.06 / +0.040 |
+| 43 | 585 / 1.15 / +0.095 | 843 / 1.10 / +0.061 | 403 / 1.19 / +0.117 | 608 / 1.02 / +0.014 |
+| 44 | 941 / 1.09 / +0.055 | 650 / 1.08 / +0.055 | 579 / 1.02 / +0.017 | 933 / 1.05 / +0.036 |
+| **Mean** | **PF 1.09, +0.059 R** | **PF 1.07, +0.043 R** | **PF 1.10, +0.064 R** | **PF 1.05, +0.030 R** |
+| Prediction loss | 0.8887 | 0.8881 | 0.8889 | 0.8864 |
+
+The adoption rule was set before these runs: a version must beat "No map" on all three seeds, or by at least +0.03 R per trade on average.
+
+- **Forecast head only:** better on two seeds and worse on one, +0.006 R on average. Not adopted.
+- **Map + forecast head:** worse on two seeds, −0.028 R on average. Not adopted. Its prediction loss was slightly lower than "No map" on every seed, by 0.001–0.004 (about 0.3 %). That gain was too small to show up in trades.
+- **Reach version** (map plus the simpler up/down head, seed 42 only): 811 trades, PF 0.99, −0.009 R. It had the lowest prediction loss of any run (0.8851) and the worst trades. A lower loss is not the same as better trades.
+
+**Forecast quality.** Measured on unseen test data and averaged over the four folds.
+- **BSS** compares the forecast with historical average odds. 0 means no better, and a negative value means worse.
+- **AUC** measures ranking only. 0.5 is a coin flip and 1.0 is perfect.
+- The calibrated seed-42 model is the same model as the raw seed-42 model (identical trades), so the raw-to-calibrated change is the calibration alone.
+
+| | Map + forecast head, raw (3 seeds) | Forecast head only, raw (3 seeds) | Map + forecast head, calibrated (seed 42) | Reach version, calibrated (seed 42) |
+|---|---:|---:|---:|---:|
+| BSS, touch, all slots | −0.048 | −0.158 | +0.007 | +0.010 |
+| BSS, touch, within ±3 ATR | −0.071 | −0.226 | +0.003 | +0.002 |
+| Time-at-price skill | −0.007 | −0.033 | +0.003 | n/a |
+| AUC, reaches +2 / −2 ATR | 0.53 / 0.55 | 0.55 / 0.57 | 0.54 / 0.55 | 0.54 / 0.58 |
+| Direction (correlation with the 5-day move) | ≈ 0 | ≈ 0 | ≈ 0 | ≈ 0 |
+
+What the table shows:
+- **Raw forecasts were over-confident.** The model's own probabilities were worse than the averages. Most of the damage was in the first fold, which trains on 2021 alone: BSS −0.13 to −0.17 with the map, and about −0.36 without it.
+- **Calibration fixes that, and shows how little is left.** The best mix on validation data gave the model's own forecast only 10–65 % of the weight (37 % on average); the historical averages got the rest. The mixed forecast is about 0.7 % better than the averages. The simpler reach version needed less shrinking (81 % weight) and scored about 1 % better.
+- **That is about what volatility alone gives.** The volatility-only model in §2 scored about +0.006 on average over the same years. The transformer's floor plan is roughly a volatility read.
+- **It can rank, slightly.** An AUC of 0.53–0.59 means it has some sense of when big moves are more likely, mostly for 3-ATR moves and for moves down. The model that never sees the map ranks at least as well as the ones that do.
+- **No direction.** It cannot tell whether up or down is more likely.
+
+### Example: the BTC map on 27 November 2026
+
+![BTC market map and forecast](img/map_btc_example.png)
+
+This picture comes from a final model with the map and the calibrated forecast head, trained on data before 2026-06-01. It reads the last bar in the data: BTC at 59,893 on 2026-11-27 at 20:00 UTC, with an ATR of 1,187. The outcome is not known yet, so this is a live reading, not a test.
+
+**Top panel: the floor plan.** Each row is one layer; brighter means more volume, more time, or a level at that price.
+- The weekly point of control is right at price (60,042), and most of the week's trading sat just above it, up to about 61,500.
+- The monthly point of control is far above at about 66,900, at the top edge of the map.
+- Unbroken swing highs sit at 64,493 and 65,680, and unbroken swing lows at 57,371 and 54,997.
+- Old support that may now act as resistance fills 61,200–63,900 above and about 57,700–58,000 below.
+- The red line shows where the model looked. It is close to flat: an even spread would be 0.021 per slot, and the line runs from 0.016 to 0.027. The peak is on the weekly value just above price.
+- The box at the bottom left is the trade model's view, with the TP, SL and timeout chances and the expected R for a long and a short. Both are negative here, so there is no trade.
+
+**Bottom panel: where price can go in the next 5 days.**
+- The solid red line is the forecast chance of touching each price. The dashed line is the historical average for any bar.
+- Past ±1 ATR the solid line sits below the dashed one, so the model expects a quieter five days than usual. For a 2-ATR drop (about 57,500) it gives 38 % against 53 % on average; for a 2-ATR rise (about 62,300), 48 % against 56 %.
+- The blue bars show the forecast share of time at each price.
+
+**ETH and SOL** at the same bar give almost the same forecast: 38–41 % for a 2-ATR drop and 47–53 % for a 2-ATR rise. Because every coin gets the same call, it is a market-wide volatility read, not something in each coin's own map. On ETH and SOL the model's attention went mostly to the empty edges of the map, which suggests nothing in the map stood out to it.
 
 ### What the model looks at
 
@@ -122,7 +179,7 @@ The model reads the weekly and monthly profiles and the weekly time-at-price lay
 
 ## 4. How to use it
 
-- **See the map for any coin.** Train a model with the map on and the forecast head:
+- **See the map for any coin.** Train a model with the map and the forecast head. This takes about an hour on a 4-core CPU.
   ```bash
   propformer --set market_map.enabled=true --set market_map.forecast=true train
   propformer --set market_map.enabled=true --set market_map.forecast=true explain-map --symbol BTCUSDT
@@ -133,6 +190,10 @@ The model reads the weekly and monthly profiles and the weekly time-at-price lay
   - the forecast chance of reaching each price within 5 days, against the historical average;
   - for a past bar, what actually happened.
 - **Re-run the price study** with `propformer research-map`. It refuses to use data after 2026-06-01 unless you pass `--allow-holdout`.
+- **Reading the forecast.** Treat the bottom panel as a mild volatility gauge.
+  - If the solid line sits under the dashed line, expect a little less travel than usual.
+  - If it sits over the dashed line, expect a little more.
+  - Its calls are only about 1 % better than the averages, so they are too weak to size trades on, and they say nothing about direction.
 - **Practical rules from the data:**
   - Do not count on a level as a wall or a magnet.
   - Size stops and targets in ATR from volatility.
@@ -147,4 +208,6 @@ propformer research-map --out artifacts/research/map    # the price study (§1)
 propformer --set market_map.enabled=true train --wf-only                                # map as input (§3a)
 propformer --set market_map.enabled=true --set market_map.forecast=true \
            --set market_map.importance=true train --wf-only                             # forecast head + layer importance (§3b)
+propformer --set market_map.enabled=true --set market_map.forecast=true \
+           --set market_map.forecast_kind=reach train --wf-only                         # reach version (§3b)
 ```
